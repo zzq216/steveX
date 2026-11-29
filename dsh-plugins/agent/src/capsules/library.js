@@ -23,6 +23,8 @@ import { CapsuleVersions } from './versions.js'
  * - 换引用（docs/胶囊换引用设计方案.md）：staleDependents 找最新版里还钉着某个名字旧版的子树，save.js 的 repinTree 把指定引用换成最新版、存成子树的新版本
  * - 下架（整理方案 §5.4）：manifest 该名字加 `retired`，条目文件不动、带哈希的引用照常能装载；
  *   capsule_search 默认不列它。同名写入新版本（write）时下架标记自然清掉
+ * - 候选（docs/候选版本实测设计方案.md D1）：manifest 该名字加 `candidate: 哈希`，当前版（`hash`）不变；
+ *   `名字@candidate` 钉到候选。每个名字同时只有一个候选；当前版被替换、名字被下架时候选一并放弃（versions.json 记 discarded）
  */
 export class LibraryError extends Error {
   constructor(message) {
@@ -33,11 +35,13 @@ export class LibraryError extends Error {
 
 export const FOLDERS = Object.freeze(['code', 'trees'])
 const NAME = /^[a-z0-9][a-z0-9._-]*$/
-const REF = /^(code|trees|task)\/([a-z0-9][a-z0-9._-]*)(?:@([0-9a-f]{4,64}))?$/
+const REF = /^(code|trees|task)\/([a-z0-9][a-z0-9._-]*)(?:@([0-9a-f]{4,64}|candidate))?$/
+/** `名字@candidate`：钉版本时换成这个名字的候选（D2） */
+export const CANDIDATE_ALIAS = 'candidate'
 
 export function parseRef(ref) {
   const match = typeof ref === 'string' ? REF.exec(ref) : null
-  if (!match) throw new LibraryError(`bad capsule ref ${JSON.stringify(ref)} (expected code/<name>[@hash], trees/<name>[@hash] or task/<name>[@hash])`)
+  if (!match) throw new LibraryError(`bad capsule ref ${JSON.stringify(ref)} (expected code/<name>[@hash], trees/<name>[@hash], <name>@candidate or task/<name>[@hash])`)
   return { folder: match[1], name: match[2], hash: match[3] ?? null }
 }
 
@@ -130,7 +134,7 @@ export class CapsuleLibrary {
     }
     for (const [key, info] of Object.entries(this.readManifest())) {
       const entry = this.tryGet(`${key}@${info.hash}`)
-      out.push({ ref: `${key}@${info.hash}`, description: info.description ?? '', locked: Boolean(info.locked), builtin: false, kind: entry ? kindOf(key, entry) : 'missing', ...(info.savedAt ? { savedAt: info.savedAt } : {}), ...(info.retired ? { retired: info.retired } : {}) })
+      out.push({ ref: `${key}@${info.hash}`, description: info.description ?? '', locked: Boolean(info.locked), builtin: false, kind: entry ? kindOf(key, entry) : 'missing', ...(info.savedAt ? { savedAt: info.savedAt } : {}), ...(info.retired ? { retired: info.retired } : {}), ...(info.candidate ? { candidate: info.candidate } : {}) })
     }
     for (const [name, hash] of this.drafts?.latest ?? []) {
       const entry = this.drafts.entries.get(`task/${name}@${hash}`)
@@ -143,6 +147,11 @@ export class CapsuleLibrary {
   pin(ref) {
     const { folder, name, hash } = parseRef(ref)
     const key = `${folder}/${name}`
+    if (hash === CANDIDATE_ALIAS) {
+      const candidate = folder === 'task' ? null : this.readManifest()[key]?.candidate
+      if (!candidate) throw new LibraryError(`${key} has no candidate version (write ${key} for the current version)`)
+      return `${key}@${candidate}`
+    }
     if (hash) {
       this.get(ref)
       return ref
@@ -161,6 +170,7 @@ export class CapsuleLibrary {
 
   /** @returns {object} 条目（冻结）。内置条目额外带不可序列化的 host。 */
   get(ref) {
+    if (typeof ref === 'string' && ref.endsWith(`@${CANDIDATE_ALIAS}`)) ref = this.pin(ref)
     const { folder, name, hash } = parseRef(ref)
     if (!hash) throw new LibraryError(`capsule ref ${ref} has no @hash; pin it first`)
     const key = `${folder}/${name}@${hash}`
@@ -236,21 +246,33 @@ export class CapsuleLibrary {
    * @returns {{ ref: string, hash: string, created: boolean }}
    */
   write(folder, entry) {
+    const { hash, created } = this.writeFile(folder, entry)
+    const key = `${folder}/${entry.name}`
+    const manifest = this.readManifest()
+    // savedAt（整理范围方案 R2）：这个名字的最新版是什么时候存的；同一哈希再存一次（最新版没变）保留原来的时刻
+    const prev = manifest[key]
+    const savedAt = prev?.hash === hash && prev.savedAt ? prev.savedAt : new Date(this.now()).toISOString()
+    manifest[key] = { hash, description: entry.description ?? '', ...(entry.locked ? { locked: true } : {}), savedAt }
+    // 候选（D1）：当前版换了，原来的候选一并放弃；同一哈希再存一次（当前版没变）候选留着
+    if (prev?.candidate) {
+      if (prev.hash === hash) manifest[key].candidate = prev.candidate
+      else this.versions.mark(key, prev.candidate, prev.candidate === hash
+        ? { promoted: { at: savedAt, reason: '以同样的内容直接替换了当前版' } }
+        : { discarded: { at: savedAt, reason: '当前版已换' } })
+    }
+    this.writeManifest(manifest)
+    return { ref: `${key}@${hash}`, hash, created }
+  }
+
+  /** 只写版本文件（不动 manifest）。同内容已存在则不写。@returns {{ hash, created }} */
+  writeFile(folder, entry) {
     if (!this.dir) throw new LibraryError('no capsule library directory configured')
     if (!FOLDERS.includes(folder)) throw new LibraryError(`folder must be code or trees`)
     if (!NAME.test(entry?.name ?? '')) throw new LibraryError(`capsule name must match ${NAME}`)
     if (this.builtinLatest.has(`${folder}/${entry.name}`)) throw new LibraryError(`${folder}/${entry.name} is a built-in name`)
     const signatureErrors = validateSignature(entry.signature)
     if (signatureErrors.length) throw new LibraryError(signatureErrors.join('; '))
-
-    const stored = {
-      name: entry.name,
-      ...(entry.description ? { description: entry.description } : {}),
-      ...(entry.locked ? { locked: true } : {}),
-      signature: entry.signature,
-      ...(entry.preconditions?.length ? { preconditions: entry.preconditions } : {}),
-      body: entry.body
-    }
+    const stored = storedOf(entry)
     const hash = hashEntry(stored)
     const dir = path.join(this.dir, folder)
     const file = path.join(dir, `${entry.name}@${hash}.json`)
@@ -259,14 +281,58 @@ export class CapsuleLibrary {
       fs.mkdirSync(dir, { recursive: true })
       writeAtomic(file, JSON.stringify(stored, null, 2) + '\n')
     }
+    return { hash, created }
+  }
+
+  // ── 候选（docs/候选版本实测设计方案.md）─────────────────────────────────
+
+  /** 这个名字的候选哈希；没有 = null */
+  candidateOf(key) {
+    return this.readManifest()[key]?.candidate ?? null
+  }
+
+  /**
+   * 存成候选（D1）：版本文件写进库、manifest 的 `candidate` 指向它，当前版不变。调用方（bridge.saveCapsule）负责
+   * "已有候选时怎么做"的规则；这里只拒绝和当前版、现有候选、旧版本、放弃过的版本相同的内容。
+   * @returns {{ ref, hash, created, previous: string|null }}  previous = 被顶替的旧候选
+   */
+  writeCandidate(folder, entry) {
+    const key = `${folder}/${entry?.name}`
     const manifest = this.readManifest()
-    // savedAt（整理范围方案 R2）：这个名字的最新版是什么时候存的；同一哈希再存一次（最新版没变）保留原来的时刻
-    const prev = manifest[`${folder}/${entry.name}`]
-    const savedAt = prev?.hash === hash && prev.savedAt ? prev.savedAt : new Date(this.now()).toISOString()
-    manifest[`${folder}/${entry.name}`] = { hash, description: entry.description ?? '', ...(entry.locked ? { locked: true } : {}), savedAt }
-    fs.mkdirSync(this.dir, { recursive: true })
-    writeAtomic(this.manifestPath(), JSON.stringify(sortKeys(manifest), null, 2) + '\n')
-    return { ref: `${folder}/${entry.name}@${hash}`, hash, created }
+    const info = manifest[key]
+    if (!info) throw new LibraryError(`${key} is not in the library yet; a candidate needs a current version to compete with`)
+    const hash = hashEntry(storedOf(entry))
+    if (hash === info.hash) throw new LibraryError(`this is the same as the current version ${key}@${hash}; nothing to try`)
+    if (hash === info.candidate) throw new LibraryError(`this is the same as the existing candidate ${key}@${hash}`)
+    const record = this.versions.get(key, hash)
+    if (record?.discarded) throw new LibraryError(`${key}@${hash} was discarded before (${record.discarded.reason}); a candidate cannot bring it back`)
+    if (this.versionHashes(key).includes(hash)) throw new LibraryError(`this is the old version ${key}@${hash}; to use it, reference it with @${hash} (write in its version note when it is better)`)
+    const { created } = this.writeFile(folder, entry)
+    const previous = info.candidate ?? null
+    manifest[key] = { ...info, candidate: hash }
+    this.writeManifest(manifest)
+    return { ref: `${key}@${hash}`, hash, created, previous }
+  }
+
+  /** 转正（D4）：manifest 的当前版换成候选，候选清空。@returns {{ key, hash, parent, description }} */
+  promoteCandidate(key) {
+    const { manifest, info } = this.manifestEntry(key)
+    if (!info.candidate) throw new LibraryError(`${key} has no candidate`)
+    const entry = this.get(`${key}@${info.candidate}`)
+    const { candidate, ...rest } = info
+    manifest[key] = { ...rest, hash: candidate, description: entry.description ?? rest.description ?? '', savedAt: new Date(this.now()).toISOString() }
+    this.writeManifest(manifest)
+    return { key, hash: candidate, parent: info.hash, description: manifest[key].description }
+  }
+
+  /** 清掉候选（放弃 / 被修订时由调用方记 versions）。@returns {string|null} 清掉的哈希 */
+  clearCandidate(key) {
+    const { manifest, info } = this.manifestEntry(key)
+    if (!info.candidate) return null
+    const { candidate, ...rest } = info
+    manifest[key] = rest
+    this.writeManifest(manifest)
+    return candidate
   }
 
   /** 一个已归档文件的位置（archive/<日期>/<folder>/<file>，取最新的那次）；没有 = null */
@@ -304,7 +370,10 @@ export class CapsuleLibrary {
     }
     const before = info.retired ?? null
     const after = { at, reason, ...(supersededBy ? { supersededBy } : {}), ...(by ? { by } : {}) }
-    manifest[key] = { ...info, retired: after }
+    // 候选（D1）：名字下架，候选一并放弃
+    const { candidate, ...rest } = info
+    if (candidate) this.versions.mark(key, candidate, { discarded: { at: at ?? new Date(this.now()).toISOString(), reason: '名字已下架' } })
+    manifest[key] = { ...rest, retired: after }
     this.writeManifest(manifest)
     return { key, hash: info.hash, before, after }
   }
@@ -397,6 +466,18 @@ function kindOf(key, entry) {
 }
 
 /** 条目文件的字段顺序照 write()：name、description、其余 */
+/** 落盘的条目内容（哈希按它算） */
+function storedOf(entry) {
+  return {
+    name: entry.name,
+    ...(entry.description ? { description: entry.description } : {}),
+    ...(entry.locked ? { locked: true } : {}),
+    signature: entry.signature,
+    ...(entry.preconditions?.length ? { preconditions: entry.preconditions } : {}),
+    body: entry.body
+  }
+}
+
 function withDescription(stored, description) {
   const { name, description: _old, ...rest } = stored
   return { name, ...(description ? { description } : {}), ...rest }

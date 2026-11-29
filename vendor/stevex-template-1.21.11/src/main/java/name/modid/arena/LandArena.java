@@ -79,6 +79,8 @@ public final class LandArena {
     private static final int MAX_TRACE = 36000;
     /** finish 返回的轨迹：每 4 tick 一个点，最多 3000 个（Q13） */
     private static final int TRACE_STEP = 4, TRACE_MAX = 3000;
+    /** 轨迹每 tick 一组：x、y、z、标志、tick、偏航角、按键、本轮开始后的毫秒数（第五稿 Q22） */
+    private static final int TRACE_STRIDE = 8;
 
     /** 只能待在水里的方块：和它所在位置的水一样处理（Q3） */
     private static final Set<Block> WATER_ONLY = Set.of(Blocks.KELP, Blocks.KELP_PLANT, Blocks.SEAGRASS, Blocks.TALL_SEAGRASS, Blocks.BUBBLE_COLUMN);
@@ -510,10 +512,14 @@ public final class LandArena {
         Long fellAtMs;
         Vec3 lastInField;
         int lastInFieldTick;
-        float[] trace = new float[4096 * 5];
+        double[] trace = new double[4096 * TRACE_STRIDE];
         int traceLen; // tick 数
         final List<int[]> events = new ArrayList<>(); // [tick, 0=起跳 1=落地 2=经过点 3=受伤]
         boolean lastGround = true;
+        // 判定按移动包（《陆地判定按移动包设计方案》J1、J2）：上一个服务端 tick 以来接受的移动包位置，
+        // 每项 {x, y, z, 偏航, 按键, 标志, ms}；tick 里按顺序判定、记行后清空
+        final List<double[]> moves = new ArrayList<>();
+        Vec3 lastJudged; // 上一次判过的位置：完全相同的不再判（拉回、只转视角、tick 里再看一遍）
 
         Round(Setup setup, UUID player, Built built, int startTick) {
             this.setup = setup;
@@ -605,53 +611,32 @@ public final class LandArena {
         return Math.floor(p.x) == Math.floor(pt[0]) && Math.floor(p.z) == Math.floor(pt[2]) && Math.abs(p.y - pt[1]) <= tol;
     }
 
-    /** 服务器 tick：轨迹、开始移动、中间点、到达、掉出场地、死亡后的收尾（Q8、Q10、Q13） */
-    static void tick(MinecraftServer server, ServerPlayer player) {
+    /** 一个服务端 tick 里最多缓冲几个移动包（正常 1–2 个；防本轮异常时无限增长） */
+    private static final int MAX_MOVES_PER_TICK = 20;
+
+    /**
+     * 服务端处理完一个移动包（{@code ServerMoveJudgeMixin}，挂在 handleMovePlayer 的 RETURN）：记下这时玩家的位置。
+     * 判定和记行都放到这个 tick 结束时的 {@link #tick}，用同一个 tick 计数（J1、J2）——
+     * 两个包落在同一个服务端 tick 之前到达时，前一个位置原来看不到。
+     */
+    public static void onMove(ServerPlayer player) {
         Round r = round;
-        if (r == null || !player.getUUID().equals(r.player)) return;
-        int t = server.getTickCount() - r.startTick;
+        if (r == null || !player.getUUID().equals(r.player) || r.dead != null || r.fell != null) return;
+        if (r.moves.size() >= MAX_MOVES_PER_TICK) return;
         Vec3 p = player.position();
-        // 死亡被拦下后（allowDeath）：传送出场、回满血
-        if (r.dead != null && !r.deadHandled) {
-            r.deadHandled = true;
-            player.resetFallDistance();
-            player.clearFire();
-            player.setHealth(player.getMaxHealth());
-            ArenaManager.teleportOutside(server, player, r.site);
-            return;
-        }
-        if (r.dead != null || r.fell != null) return;
-        record(r, t, p, player.onGround(), player.isSprinting());
-        if (player.onGround() != r.lastGround) {
-            r.events.add(new int[]{t, player.onGround() ? 1 : 0});
-            r.lastGround = player.onGround();
-        }
-        if (r.moveTick == null) {
-            double[] s = r.setup.start();
-            double dh = Math.hypot(p.x - s[0], p.z - s[2]);
-            if (dh > MOVE_EPS || Math.abs(p.y - s[1]) > MOVE_EPS) {
-                r.moveTick = t;
-                r.moveAtMs = System.currentTimeMillis();
-            }
-        }
-        if (inField(r, p)) {
-            r.lastInField = p;
-            r.lastInFieldTick = t;
-        }
-        // 掉出场地（Q10）：不等摔死，记下、传送到场外平台
-        if (p.y < r.bottom - 2) {
-            Map<String, Object> fell = new LinkedHashMap<>();
-            fell.put("tick", t);
-            fell.put("pos", vec(p));
-            fell.put("edge", vec(r.lastInField));
-            fell.put("edgeTick", r.lastInFieldTick);
-            r.fell = fell;
-            r.fellAtMs = System.currentTimeMillis();
-            player.resetFallDistance();
-            ArenaManager.teleportOutside(server, player, r.site);
-            return;
-        }
-        if (r.reachedTick != null) return;
+        r.moves.add(new double[]{p.x, p.y, p.z, player.getYRot(), keyBits(player.getLastClientInput()),
+            (player.onGround() ? 1 : 0) | (player.isSprinting() ? 2 : 0), System.currentTimeMillis() - r.startMs});
+    }
+
+    /**
+     * 按顺序经过、顺序不对时到过、到达（Q4）。移动包里的每个位置和 tick 看到的位置都走这里；
+     * 和上一次判过的位置完全相同就不判（相邻两点在同一格时，同一个位置不能一次过两个）。
+     * @return 标记要不要重发
+     */
+    private static boolean judge(Round r, Vec3 p, int t) {
+        if (r.reachedTick != null) return false;
+        if (p.equals(r.lastJudged)) return false;
+        r.lastJudged = p;
         List<double[]> pts = r.setup.points();
         boolean changed = false;
         // 按顺序经过（Q4）：第 k 个点只有在第 k−1 个经过以后才算；先到了后面的点记"顺序不对时到过"
@@ -671,20 +656,100 @@ public final class LandArena {
             r.reachedAtMs = System.currentTimeMillis();
             changed = true;
         }
+        return changed;
+    }
+
+    /** 服务器 tick：轨迹、开始移动、中间点、到达、掉出场地、死亡后的收尾（Q8、Q10、Q13） */
+    static void tick(MinecraftServer server, ServerPlayer player) {
+        Round r = round;
+        if (r == null || !player.getUUID().equals(r.player)) return;
+        int t = server.getTickCount() - r.startTick;
+        Vec3 p = player.position();
+        // 死亡被拦下后（allowDeath）：传送出场、回满血
+        if (r.dead != null && !r.deadHandled) {
+            r.deadHandled = true;
+            player.resetFallDistance();
+            player.clearFire();
+            player.setHealth(player.getMaxHealth());
+            ArenaManager.teleportOutside(server, player, r.site);
+            return;
+        }
+        if (r.dead != null || r.fell != null) {
+            r.moves.clear();
+            return;
+        }
+        // 这个 tick 里先收到的移动包位置：各记一行，标志加 4（J2）；最后一个和现在的位置相同就不另记（就是下面那一行）
+        List<double[]> moves = new ArrayList<>(r.moves);
+        r.moves.clear();
+        for (int k = 0; k < moves.size(); k++) {
+            double[] m = moves.get(k);
+            if (k == moves.size() - 1 && m[0] == p.x && m[1] == p.y && m[2] == p.z) break;
+            record(r, t, new Vec3(m[0], m[1], m[2]), ((int) m[5] & 1) != 0, ((int) m[5] & 2) != 0, (float) m[3], (int) m[4], (long) m[6], true);
+        }
+        record(r, t, p, player.onGround(), player.isSprinting(), player.getYRot(), keyBits(player.getLastClientInput()), System.currentTimeMillis() - r.startMs, false);
+        if (player.onGround() != r.lastGround) {
+            r.events.add(new int[]{t, player.onGround() ? 1 : 0});
+            r.lastGround = player.onGround();
+        }
+        if (r.moveTick == null) {
+            double[] s = r.setup.start();
+            double dh = Math.hypot(p.x - s[0], p.z - s[2]);
+            if (dh > MOVE_EPS || Math.abs(p.y - s[1]) > MOVE_EPS) {
+                r.moveTick = t;
+                r.moveAtMs = System.currentTimeMillis();
+            }
+        }
+        if (inField(r, p)) {
+            r.lastInField = p;
+            r.lastInFieldTick = t;
+        }
+        // 移动包里的位置按收到的顺序先判（J1）：服务端这一 tick 只看得到最后一个
+        boolean changed = false;
+        for (double[] m : moves) changed |= judge(r, new Vec3(m[0], m[1], m[2]), t);
+        // 掉出场地（Q10）：不等摔死，记下、传送到场外平台
+        if (p.y < r.bottom - 2) {
+            if (changed) publishMarkers(r);
+            Map<String, Object> fell = new LinkedHashMap<>();
+            fell.put("tick", t);
+            fell.put("pos", vec(p));
+            fell.put("edge", vec(r.lastInField));
+            fell.put("edgeTick", r.lastInFieldTick);
+            r.fell = fell;
+            r.fellAtMs = System.currentTimeMillis();
+            player.resetFallDistance();
+            ArenaManager.teleportOutside(server, player, r.site);
+            return;
+        }
+        // 传送、被推这类不走移动包的位置靠这一次（和最后一个移动包相同的不再判）
+        changed |= judge(r, p, t);
         if (changed) publishMarkers(r);
     }
 
-    /** 一个轨迹点：x、y、z、标志（1 在地上、2 疾跑）、tick（本轮从 prepare 起算） */
-    private static void record(Round r, int tick, Vec3 p, boolean ground, boolean sprint) {
+    /**
+     * 一个轨迹点：x、y、z、标志（1 在地上、2 疾跑）、tick（本轮从 prepare 起算）；
+     * 第五稿 Q22 另记偏航角、按键（{@link #keyBits}，服务器这一 tick 看到的客户端输入，F23）、本轮开始后的毫秒数。
+     * extra = 同一个服务端 tick 里先收到的移动包位置（标志加 4，《陆地判定按移动包设计方案》J2）。
+     */
+    private static void record(Round r, int tick, Vec3 p, boolean ground, boolean sprint, float yaw, int keys, long ms, boolean extra) {
         if (r.traceLen >= MAX_TRACE) return;
-        if ((r.traceLen + 1) * 5 > r.trace.length) r.trace = Arrays.copyOf(r.trace, r.trace.length * 2);
-        int i = r.traceLen * 5;
-        r.trace[i] = (float) p.x;
-        r.trace[i + 1] = (float) p.y;
-        r.trace[i + 2] = (float) p.z;
-        r.trace[i + 3] = (ground ? 1 : 0) | (sprint ? 2 : 0);
+        if ((r.traceLen + 1) * TRACE_STRIDE > r.trace.length) r.trace = Arrays.copyOf(r.trace, r.trace.length * 2);
+        int i = r.traceLen * TRACE_STRIDE;
+        r.trace[i] = p.x;
+        r.trace[i + 1] = p.y;
+        r.trace[i + 2] = p.z;
+        r.trace[i + 3] = (ground ? 1 : 0) | (sprint ? 2 : 0) | (extra ? 4 : 0);
         r.trace[i + 4] = tick;
+        r.trace[i + 5] = yaw;
+        r.trace[i + 6] = keys;
+        r.trace[i + 7] = ms;
         r.traceLen++;
+    }
+
+    /** 按键位：1 前进 2 后退 4 左 8 右 16 跳 32 潜行 64 疾跑（{@code Input} 的七个键，对应 key/up、down、left、right、jump、sneak、sprint） */
+    private static int keyBits(net.minecraft.world.entity.player.Input in) {
+        if (in == null) return 0;
+        return (in.forward() ? 1 : 0) | (in.backward() ? 2 : 0) | (in.left() ? 4 : 0) | (in.right() ? 8 : 0)
+            | (in.jump() ? 16 : 0) | (in.shift() ? 32 : 0) | (in.sprint() ? 64 : 0);
     }
 
     /** Fabric AFTER_DAMAGE：本轮玩家的每一次受伤（Q9） */
@@ -804,6 +869,7 @@ public final class LandArena {
         for (int[] e : r.events) events.add(List.of(e[0], e[1]));
         m.put("events", events);
         m.put("trace", trace(r));
+        m.put("motion", motion(r));
         return m;
     }
 
@@ -817,15 +883,17 @@ public final class LandArena {
         int from = r.traceLen - 1;
         if (r.moveTick != null) {
             for (int i = 0; i < r.traceLen; i++) {
-                if ((int) r.trace[i * 5 + 4] >= r.moveTick - 1) {
+                if ((int) r.trace[i * TRACE_STRIDE + 4] >= r.moveTick - 1) {
                     from = i;
                     break;
                 }
             }
         }
         List<Integer> keep = new ArrayList<>();
+        int n = 0; // 每 tick 一个点：同一 tick 里先收到的位置（标志 4）不进抽稀轨迹
         for (int i = Math.max(0, from); i < r.traceLen; i++) {
-            if ((i - from) % TRACE_STEP == 0 || i == r.traceLen - 1 || eventTicks.contains((int) r.trace[i * 5 + 4])) keep.add(i);
+            if (((int) r.trace[i * TRACE_STRIDE + 3] & 4) != 0) continue;
+            if (n++ % TRACE_STEP == 0 || i == r.traceLen - 1 || eventTicks.contains((int) r.trace[i * TRACE_STRIDE + 4])) keep.add(i);
         }
         while (keep.size() > TRACE_MAX) {
             List<Integer> half = new ArrayList<>();
@@ -834,10 +902,35 @@ public final class LandArena {
         }
         List<List<Number>> out = new ArrayList<>(keep.size());
         for (int idx : keep) {
-            int i = idx * 5;
-            out.add(List.of((int) r.trace[i + 4], round2(r.trace[i]), round2(r.trace[i + 1]), round2(r.trace[i + 2]), (int) r.trace[i + 3]));
+            int i = idx * TRACE_STRIDE;
+            out.add(List.of((int) r.trace[i + 4], round2(r.trace[i]), round2(r.trace[i + 1]), round2(r.trace[i + 2]), (int) r.trace[i + 3] & 3));
         }
         return out;
+    }
+
+    /**
+     * 完整的逐 tick 移动记录（第五稿 Q22）：从开始移动的前一 tick 到结束，每 tick 一行
+     * [tick, ms（本轮开始后）, x, y, z, 偏航角, 标志, 按键]；没开始移动就是空的。startMs = 本轮开始的时刻（epoch 毫秒）。
+     * 同一个服务端 tick 里先收到的移动包位置另占一行、tick 相同、标志加 4，排在这个 tick 那一行前面（J2）。
+     */
+    private static Map<String, Object> motion(Round r) {
+        List<List<Number>> rows = new ArrayList<>();
+        if (r.moveTick != null) {
+            for (int idx = 0; idx < r.traceLen; idx++) {
+                int i = idx * TRACE_STRIDE;
+                if ((int) r.trace[i + 4] < r.moveTick - 1) continue;
+                rows.add(List.of((int) r.trace[i + 4], (long) r.trace[i + 7], round3(r.trace[i]), round3(r.trace[i + 1]), round3(r.trace[i + 2]),
+                    Math.round(r.trace[i + 5] * 10) / 10.0, (int) r.trace[i + 3], (int) r.trace[i + 6]));
+            }
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("startMs", r.startMs);
+        m.put("rows", rows);
+        return m;
+    }
+
+    private static double round3(double d) {
+        return Math.round(d * 1000) / 1000.0;
     }
 
     private static List<Double> vec(Vec3 v) {

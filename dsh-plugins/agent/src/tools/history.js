@@ -1,10 +1,11 @@
 import { JSON_OUTPUT, textBlocks, sessionOf } from './shared.js'
 import { formatProfile } from '../history/profile.js'
+import { MOTION_MAX_BYTES, MOTION_MAX_TICKS } from '../bt/motion.js'
 
 /**
  * 任务历史（任务历史与复盘评估设计方案 H2、H3、H5）：task_search、task_get、task_assess。
  *
- * task_search / task_get 在规划、展开、修补、复盘回合可用（HISTORY_TOOLS）；task_get 在规划 / 展开 / 修补回合里
+ * task_search / task_get 在规划、展开、修补、复盘、整理回合可用（HISTORY_TOOLS）；task_motion 只在复盘、整理回合；task_get 在规划 / 展开 / 修补回合里
  * 看过的记录记为本任务的前驱，复盘时核对它记下的问题（H7）。task_assess 只在复盘回合（REFLECT_ONLY_TOOLS）。
  *
  * @param {object} services
@@ -51,7 +52,26 @@ export function historyTools({ history, bridge, maxOutputChars }) {
         const rec = history.get(args.taskId, { node: args.node ?? null })
         if (!rec) return { ok: false, error: `没有任务记录 ${args.taskId}（用 task_search 查 id）` }
         const viewedBy = bridge?.noteHistoryView?.(sessionOf(exec), rec.taskId) ?? null
-        return { ok: true, record: rec, ...(viewedBy ? { viewedBy } : {}) }
+        const motion = bridge?.motionSummaryOf?.(rec.taskId) ?? null
+        return { ok: true, record: rec, ...(viewedBy ? { viewedBy } : {}), ...(motion ? { motion } : {}) }
+      }
+    },
+    {
+      name: 'task_motion',
+      description: [
+        '查一个以往任务的逐 tick 移动记录（每 tick 的位置、水平速度、朝向、在不在地上、是否疾跑、按着的键），用来核对以往任务里记下的判断。只有陆地寻路训练场的轮次有（task_get 的记录里写着有没有）；已归档的没有。只在复盘、整理回合可用。',
+        `查法同 bt_inspect 的 motion：不给 from / to = 概览（覆盖的 tick 范围、按键变化表、那一轮的事件 tick）；给 from / to（tick）= 逐 tick 的行，一次最多 ${MOTION_MAX_TICKS} tick。`
+      ].join('\n'),
+      parameters: {
+        taskId: { type: 'string', required: true, description: '任务 id（task_search / task_get 里的）' },
+        from: { type: 'integer', description: '从哪个 tick 起' },
+        to: { type: 'integer', description: '到哪个 tick（含）' }
+      },
+      output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(value.ok ? capText(JSON.stringify(value.value, null, 1), MOTION_MAX_BYTES) : `没有结果：${value.error}`) },
+      isConcurrencySafe: () => true,
+      async execute(args) {
+        if (!bridge?.taskMotion) return { ok: false, error: '没有接上执行器（task_motion 不可用）' }
+        return JSON.parse(JSON.stringify(bridge.taskMotion({ taskId: args.taskId, from: args.from ?? null, to: args.to ?? null })))
       }
     },
     {
@@ -111,6 +131,8 @@ function renderRecord(value, maxChars) {
     `${r.taskId}  ${r.at.slice(0, 16).replace('T', ' ')}  ${r.outcome ?? '?'}${r.archived ? '（已归档）' : ''}`,
     `指令：${r.goal}`,
     `回合 ${r.metrics.turns ?? '-'}${r.metrics.tokens?.total ? `，token ${r.metrics.tokens.total}` : ''}${llmTimes(r.metrics)}${r.metrics.reflectTokens?.total ? `（复盘 token ${r.metrics.reflectTokens.total}）` : ''}${r.predecessors?.length ? `；参考过：${r.predecessors.join(', ')}` : ''}`,
+    ...(r.candidates?.length ? [`用到的候选：${r.candidates.map((c) => `${c.ref}（当时的当前版 ${c.current}${c.ran ? '' : '，没执行到'}）`).join('；')}`] : []),
+    ...(value.motion ? [`逐 tick 移动记录：tick ${value.motion.from}–${value.motion.to}，共 ${value.motion.rows} 行（复盘、整理回合用 task_motion 查）`] : []),
     '',
     '成本画像：',
     formatProfile(r.profile),
@@ -124,6 +146,15 @@ function renderRecord(value, maxChars) {
     ...(value.viewedBy ? ['', `（已记为任务 ${value.viewedBy} 参考过的任务：它复盘时会核对上面待验证的问题）`] : [])
   ].join('\n')
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n…（已截断到 ${maxChars} 字符；用 node 参数只看某个子树）` : text
+}
+
+/** 按 UTF-8 字节截断，提示缩小 tick 范围 */
+function capText(text, maxBytes) {
+  const bytes = Buffer.byteLength(text)
+  if (bytes <= maxBytes) return text
+  let cut = text.slice(0, maxBytes)
+  while (Buffer.byteLength(cut) > maxBytes) cut = cut.slice(0, -64)
+  return `${cut}\n…（结果共 ${bytes} 字节，已截断到 ${maxBytes}；请缩小 from / to 的范围）`
 }
 
 function renderAssess(value) {

@@ -296,7 +296,7 @@ function harness({ script, timeoutSec = 600, wallTimeoutSec = 2400, cancelTurn =
   })
   const records = (name = 'craft2x2') => fs.readFileSync(path.join(dir, 'training', `${name}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const done = async () => { while (trainer.running()) await new Promise((resolve) => setImmediate(resolve)) }
-  return { trainer, calls, records, done, opened, notices, planned, sleeps, instructions, arena }
+  return { trainer, calls, records, done, opened, notices, planned, sleeps, instructions, arena, dir }
 }
 
 /** 规划交树 → 跑几秒 → 合成 → 任务结束。 */
@@ -5781,7 +5781,7 @@ test('land options (§5.2): defaults per type, ground checks per type, size 2–
   assert.equal(cfg.route.type, 'route')
   assert.deepEqual(cfg.route.origin, LAND_ORIGIN_T)
   const r = land.landOptions('route', {}, cfg.route)
-  assert.deepEqual([r.ground, r.grounds, r.memory, r.size.flat, r.points, r.dist.flat], ['flat', ['flat'], 'prefill', { lo: 2, hi: 2 }, { lo: 2, hi: 4 }, { lo: 12, hi: 28 }])
+  assert.deepEqual([r.ground, r.grounds, r.memory, r.size.flat, r.points, r.dist.flat], ['flat', ['flat'], 'prefill', { lo: 4, hi: 4 }, { lo: 2, hi: 4 }, { lo: 24, hi: 56 }], '两个题型的场地统一：64 × 64、起终点 24-56（2026-11-29）')
   const g = land.landOptions('goal', {}, cfg.goal)
   assert.deepEqual([g.ground, g.size.synthetic, g.dist.synthetic, g.relief.synthetic], ['synthetic', { lo: 4, hi: 4 }, { lo: 24, hi: 56 }, { lo: 4, hi: 12 }])
   assert.equal(g.points, undefined)
@@ -5989,6 +5989,9 @@ function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arena
         L.damage = [{ tick: 200, atMs: clock(), source: 'minecraft:fall', amount: 1, health: 19, pos: [10500.3, 101, 9990.2], fallDistance: 4.2 }]
       }
       L.trace = [[39, ...world.params.land.start, 1], [60, 10500, 101, 9990, 3], [400, ...world.params.land.goal, 1]]
+      // 第五稿 Q22：完整的逐 tick 记录 [tick, ms, x, y, z, yaw, flags, keys]
+      const [sx, sy, sz] = world.params.land.start
+      L.motion = { startMs: 1_000_000, rows: [[39, 1950, sx, sy, sz, 90, 1, 0], [40, 2000, sx, sy, sz, 90, 1, 65], [41, 2050, sx + 0.143, sy, sz, 90, 1, 65]] }
     } else if (plan === 'skip') {
       L.reachedTick = null
     } else if (plan === 'fall') {
@@ -6027,14 +6030,14 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; pre
   const h = landHarness()
   const started = h.trainer.start({ sessionId: 'console', arena: 'route', runs: 2, seed: 5 })
   assert.equal(started.ok, true, started.error)
-  assert.match(started.text, /ground=flat，memory=prefill，size=2，points=2-4，edge=0-2，dist=12-28，offset=0-16/)
+  assert.match(started.text, /ground=flat，memory=prefill，size=4，points=2-4，edge=0-2，dist=24-56，offset=0-16/)
   await h.done()
   const records = h.records('route')
   assert.equal(records.length, 2)
   const methods = h.calls.map(([m]) => m)
   assert.ok(methods.indexOf('arena/land-build') < methods.indexOf('arena/prepare'))
   const { offset: off0, ...build0 } = h.world.builds[0]
-  assert.deepEqual(build0, { arena: 'land', origin: LAND_ORIGIN_T, ground: 'flat', size: 2 })
+  assert.deepEqual(build0, { arena: 'land', origin: LAND_ORIGIN_T, ground: 'flat', size: 4 })
   assert.ok(off0.length === 2 && off0.every((v) => Number.isInteger(v) && v >= 0 && v <= 16), JSON.stringify(off0))
   const prep = h.calls.find(([m]) => m === 'arena/prepare')[1]
   assert.equal(prep.station, 'land')
@@ -6043,12 +6046,12 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; pre
   assert.deepEqual([prep.land.kind, prep.land.markers, prep.land.memory], ['route', true, 'prefill'])
   const r = records[0]
   assert.equal(r.outcome, 'success', JSON.stringify(r))
-  assert.deepEqual([r.faults, r.doomed, r.reached, r.ground, r.memory, r.size], [[], null, true, 'flat', 'prefill', 2])
+  assert.deepEqual([r.faults, r.doomed, r.reached, r.ground, r.memory, r.size], [[], null, true, 'flat', 'prefill', 4])
   // 第四稿：记录带偏移和边缘点；题目在偏移后的场地里
   assert.deepEqual(r.offset, off0)
   assert.ok(Array.isArray(r.edgePoints) && r.edgePoints.length <= 2)
   for (const p of [r.start, ...r.points, r.goal]) {
-    assert.ok(p[0] >= LAND_ORIGIN_T[0] + off0[0] && p[0] < LAND_ORIGIN_T[0] + off0[0] + 32 && p[2] >= LAND_ORIGIN_T[2] + off0[1] && p[2] < LAND_ORIGIN_T[2] + off0[1] + 32, JSON.stringify(p))
+    assert.ok(p[0] >= LAND_ORIGIN_T[0] + off0[0] && p[0] < LAND_ORIGIN_T[0] + off0[0] + 64 && p[2] >= LAND_ORIGIN_T[2] + off0[1] && p[2] < LAND_ORIGIN_T[2] + off0[1] + 64, JSON.stringify(p))
   }
   assert.equal(r.moveTicks, 360)
   assert.equal(r.ratio, Math.round((360 / r.reference.ticks) * 1000) / 1000)
@@ -6059,14 +6062,27 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; pre
   assert.match(text, /^你站在 \(\d+\.5, 101, \d+\.5\)。请以最快速度按顺序经过下面 \d 个点，最后走到终点/)
   assert.match(text, /\n1\. \(\d+\.5, 101, \d+\.5\)\n2\. /)
   assert.doesNotMatch(text, /记忆|场地|掉下去|平地/)
+  // 2026-11-29：写明判定的高度（与 LandArena.at 的 1.0 / 0.5 一致）和按用时比
+  assert.match(text, /脚的高度和点相差不超过 1 格；跳在空中从格子上方越过、脚高出点 1 格以上的不算/)
+  assert.match(text, /脚的高度要和终点相差不超过半格/)
+  assert.match(text, /这道题比的是用时：先要做对（按规则到达），做对的前提下用时越短越好；树执行时的操作次数排在用时之后/)
   const debrief = h.reflects.find(([k]) => k === 'release')[2]
   assert.match(debrief, /本轮结果：success（到达）/)
   assert.match(debrief, /从开始移动到到达：360 tick（18\.0 秒）/)
   assert.match(debrief, new RegExp(`参照用时：${r.reference.ticks} tick`))
+  assert.match(debrief, /以地面疾跑的速度估算；不是用时下限/, '参照用时不写成天花板（2026-11-29）')
   assert.match(debrief, /1\. \(.*\)：第 100 tick 按顺序经过/)
   assert.match(debrief, /受伤：全程没有受伤/)
   assert.match(debrief, /你走过的路/)
   assert.doesNotMatch(debrief, /参照路线/)
+  // 第五稿 Q22：逐 tick 记录单独成文件，jsonl 里只有路径；判定说明只说工具在哪
+  assert.equal(r.motion, undefined)
+  assert.equal(r.motionFile, `training/motion/${r.taskId}.json`)
+  const motion = JSON.parse(fs.readFileSync(path.join(h.dir, r.motionFile), 'utf8'))
+  assert.deepEqual([motion.taskId, motion.arena, motion.startMs, motion.rows.length], [r.taskId, 'route', 1_000_000, 3])
+  assert.deepEqual(motion.moments.slice(0, 2), [{ tick: 40, what: '开始移动' }, { tick: 100, what: '按顺序经过第 1 点' }])
+  assert.deepEqual(motion.moments.at(-1), { tick: 400, what: '到达终点' })
+  assert.match(debrief, /逐 tick 的位置、水平速度、朝向和按键可以用 bt_inspect（what: "motion"）按 tick 范围查。/)
 })
 
 test('land goal run on real terrain (Q3, Q9, Q10): rejected windows are tried in turn and recorded; damage is recorded but still success; falling off ends the round as fell; a memory error stops the batch', async () => {
@@ -6112,7 +6128,7 @@ test('land route judge (Q10): claiming done before passing every point is false_
   assert.deepEqual(r.faults, ['unreached', 'skipped'])
   const b = h.world.builds[0]
   assert.equal(b.ground, 'synthetic')
-  assert.equal(b.heights.length, 32 * 32)
+  assert.equal(b.heights.length, 64 * 64)
   assert.equal(Math.min(...b.heights), 0)
   assert.ok(Array.isArray(r.cliffs))
   assert.match(land.debriefText(r), /没有按顺序经过/)

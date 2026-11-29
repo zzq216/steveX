@@ -46,9 +46,11 @@ const SYNTH_TRIES = 5
 /** 同一块场地上最多抽几次题 */
 const SAMPLE_TRIES = 300
 export const DEFAULT_TERRAIN_SOURCES = [[2500, 2500, 16], [-2516, 2500, 16], [2500, -2516, 16], [-2516, -2516, 16]]
+/** 两个题型的场地统一（2026-11-29）：边长 4 区块（64 × 64 格）、起终点距离 24-56、偏移 0-16；只有地形和路线题的中间点不同 */
+const LAND_SHARED = { size: 4, dist: '24-56', offset: '0-16' }
 const DEFAULTS = {
-  route: { ground: 'flat', size: 2, points: '2-4', dist: '12-28', edge: '0-2', offset: '0-16' },
-  goal: { ground: 'synthetic', size: 4, dist: '24-56', offset: '0-16' }
+  route: { ...LAND_SHARED, ground: 'flat', points: '2-4', edge: '0-2' },
+  goal: { ...LAND_SHARED, ground: 'synthetic' }
 }
 const RELIEF_DEFAULT = { synthetic: '4-12', terrain: '4-24' }
 
@@ -652,6 +654,27 @@ function traceLines(record) {
   return lines
 }
 
+/**
+ * 逐 tick 移动记录（第五稿 Q22）：mod 交来的 motion 加上本轮的事件 tick（和判定说明里的一样，查的时候好定位）。
+ * 没开始移动 / 旧版 mod 没有 motion → null。
+ */
+export function motionOf(land) {
+  const rows = land?.motion?.rows
+  if (!Array.isArray(rows) || !rows.length) return null
+  const moments = []
+  if (typeof land.started === 'number') moments.push({ tick: land.started, what: '开始移动' })
+  ;(land.route?.passed ?? []).forEach((t, i) => { if (typeof t === 'number') moments.push({ tick: t, what: `按顺序经过第 ${i + 1} 点` }) })
+  for (const e of land.route?.early ?? []) moments.push({ tick: e.tick, what: `顺序不对时到过第 ${e.point + 1} 点` })
+  if (typeof land.reachedTick === 'number') moments.push({ tick: land.reachedTick, what: '到达终点' })
+  if (land.fell) {
+    if (typeof land.fell.edgeTick === 'number') moments.push({ tick: land.fell.edgeTick, what: '离开场地边缘' })
+    if (typeof land.fell.tick === 'number') moments.push({ tick: land.fell.tick, what: '掉出场地' })
+  }
+  for (const h of land.damage ?? []) moments.push({ tick: h.tick, what: `受伤（${h.source}）` })
+  moments.sort((a, b) => a.tick - b.tick)
+  return { startMs: land.motion.startMs ?? null, rows, moments }
+}
+
 /** 一轮的判定说明：只列事实，不给建议，不给参照路线（Q14） */
 export function debriefText(record) {
   const lines = []
@@ -664,7 +687,7 @@ export function debriefText(record) {
   if (record.thinkMs !== null && record.thinkMs !== undefined) lines.push(`从发布任务到开始移动：${(record.thinkMs / 1000).toFixed(1)} 秒。`)
   else lines.push('没有开始移动。')
   if (record.moveTicks !== null && record.moveTicks !== undefined) lines.push(`从开始移动到到达：${sec(record.moveTicks)}。`)
-  if (record.reference?.ticks) lines.push(`参照用时：${record.reference.ticks} tick（按一条不掉血的最短路线、全程疾跑估算）。`)
+  if (record.reference?.ticks) lines.push(`参照用时：${record.reference.ticks} tick（按一条不掉血的最短路线、以地面疾跑的速度估算；不是用时下限）。`)
   if (record.type === 'route') {
     lines.push('中间点（按要求的顺序）：')
     const passed = record.route?.passed ?? []
@@ -687,6 +710,7 @@ export function debriefText(record) {
   if (record.dead) lines.push(`死亡：第 ${record.dead.tick} tick，${SOURCE_TEXT[record.dead.source] ?? record.dead.source}（${record.dead.source}），位置 ${pos(record.dead.pos)}。`)
   lines.push('你走过的路（每秒一个点；没写"在空中"的就是站在地上）：')
   lines.push(...traceLines(record))
+  if (record.motionFile) lines.push('逐 tick 的位置、水平速度、朝向和按键可以用 bt_inspect（what: "motion"）按 tick 范围查。')
   return lines.join('\n')
 }
 
@@ -798,6 +822,8 @@ function makeTask(type) {
         fell: land?.fell ?? null,
         dead: land?.dead ?? null,
         trace: land?.trace ?? [],
+        // 第五稿 Q22：完整的逐 tick 移动记录，训练器写进 runtime/training/motion/<taskId>.json，不进 jsonl
+        motion: motionOf(land),
         doomed: doomed ? (land?.dead ? DOOMED_DIED : DOOMED_FELL) : null,
         doomedMs: doomed ? doomed.at - t0 : null,
         reachedMs: reachedAtMs !== null ? reachedAtMs - t0 : null,

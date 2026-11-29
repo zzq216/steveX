@@ -52,3 +52,29 @@ function flatten(spec) {
 function strip(object) {
   return Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined))
 }
+
+/**
+ * 代码两版之差（候选版本实测设计方案 D2）：按行比较（最长公共子序列），列出删掉的行（旧版行号）和加上的行（新版行号）。
+ * 最多 maxRows 行，多出来的写 truncated。
+ * @returns {{ rows: Array<{ op: '-' | '+', line: number, text: string }>, truncated?: number }}
+ */
+export function diffLines(fromText, toText, { maxRows = 300 } = {}) {
+  const a = String(fromText ?? '').split('\n')
+  const b = String(toText ?? '').split('\n')
+  const n = a.length
+  const m = b.length
+  // lcs[i][j] = a[i..] 与 b[j..] 的最长公共子序列长度（Uint16 够用：胶囊正文不会过 65535 行）
+  const lcs = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1])
+  }
+  const rows = []
+  let i = 0
+  let j = 0
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) { i++; j++; continue }
+    if (j < m && (i >= n || lcs[i][j + 1] >= lcs[i + 1][j])) rows.push({ op: '+', line: j + 1, text: b[j++] })
+    else rows.push({ op: '-', line: i + 1, text: a[i++] })
+  }
+  return rows.length > maxRows ? { rows: rows.slice(0, maxRows), truncated: rows.length - maxRows } : { rows }
+}

@@ -17,7 +17,10 @@ export const SOURCE_METHODS = Object.freeze({
 /** 视角平滑转动设计方案 S5：这两个接口的转法（instant、speed）由配置决定，agent 的调用里不能写 */
 export const CAMERA_METHODS = new Set(['camera/turn', 'camera/look-at'])
 export const CAMERA_OPERATOR_PARAMS = ['instant', 'speed']
-export const DEFAULT_CAMERA = Object.freeze({ instant: false, speed: 360 })
+export const DEFAULT_CAMERA = Object.freeze({ instant: false, speed: 1800 })
+
+/** 会让玩家移动的按住型键（key/attack、key/use 不算：它们改的是背包和世界） */
+export const MOVEMENT_KEYS = new Set(['key/up', 'key/down', 'key/left', 'key/right', 'key/jump', 'key/sprint', 'key/sneak'])
 
 export class GameState {
   /**
@@ -37,6 +40,7 @@ export class GameState {
     this.pollTimer = null
     this.polling = false
     this.callListeners = new Set()
+    this.heldKeys = new Set() // 树按下、还没松开的移动键（只记经过 env 的调用；releaseKeys 清掉）
   }
 
   /** 监听经命令运行环境发出的 mod 调用（训练器用它记 agent 有没有用 chat/send）。@returns 取消监听 */
@@ -122,6 +126,12 @@ export class GameState {
       return { ...params, instant: camera.instant, speed: camera.speed }
     }
     const listeners = this.callListeners
+    const held = this.heldKeys
+    const track = (method, params, res) => {
+      if (!res?.ok || !MOVEMENT_KEYS.has(method) || typeof params?.pressed !== 'boolean') return
+      if (params.pressed) held.add(method)
+      else held.delete(method)
+    }
     const check = (method, params) => {
       if (signal?.aborted) throw new Error('aborted')
       for (const listener of listeners) {
@@ -137,11 +147,14 @@ export class GameState {
       timing,
       async call(method, params = {}) {
         check(method, params)
-        return mod.call(method, withCamera(method, params))
+        const res = await mod.call(method, withCamera(method, params))
+        track(method, params, res)
+        return res
       },
       async must(method, params = {}) {
         check(method, params)
         const res = await mod.call(method, withCamera(method, params))
+        track(method, params, res)
         if (!res.ok) throw new Error(`${method}: ${res.error}`)
         return res.data
       },
@@ -161,9 +174,17 @@ export class GameState {
     const released = []
     await Promise.all(PRESSABLE_METHODS.map(async (method) => {
       const res = await this.mod.call(method, { pressed: false })
-      if (res.ok) released.push(method)
+      if (res.ok) {
+        released.push(method)
+        this.heldKeys.delete(method)
+      }
     }))
     return released.length
+  }
+
+  /** 有没有按住的移动键（只有 wait 的节点据此判断是不是"边走边等"） */
+  movementKeysHeld() {
+    return this.heldKeys.size > 0
   }
 
   async abortDefault() {

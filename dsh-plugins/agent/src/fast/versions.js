@@ -182,7 +182,8 @@ export class FastVersions {
       walkSpec(arm.then, (node) => {
         nodes++
         if (node.type === 'Steps') {
-          const waits = node.do.filter(([cmd]) => cmd === 'wait').reduce((sum, [, ms]) => sum + (Number(ms) || 0), 0)
+          // 只加字面量（Q23：引用黑板值的 wait 快树校验本来就不收）
+          const waits = node.do.filter(([cmd, ms]) => cmd === 'wait' && typeof ms === 'number').reduce((sum, [, ms]) => sum + ms, 0)
           if (waits > this.config.maxEpisodeMs) errors.push(`${label} [${node.id}]: waits add up to ${waits} ms; an episode is cut off after ${this.config.maxEpisodeMs} ms`)
         }
       })

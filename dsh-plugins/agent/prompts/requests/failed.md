@@ -20,7 +20,7 @@
 {{tree}}
 ```
 
-本任务的代码草稿：{{drafts}}
+{{candidates}}本任务的代码草稿：{{drafts}}
 
 请按下面的「慢树反思」找出原因并修复，用 `bt_submit_patch` 提交（`requestId: "{{requestId}}"`），或用 `bt_abort_task` 放弃。不合法时工具会返回逐条错误，请在本回合内修正后重交；同一请求最多 {{maxAttempts}} 次。
 

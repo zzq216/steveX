@@ -33,6 +33,7 @@ export function capsuleNameProblem(name) {
  * 复盘时的 capsule_save（P4 §4）多两个钩子；scripts/capsule-save.js 不传，就不查：
  * - rewriteDraft(ref)：子树里的 task/ 引用 → 本次复盘已转正的 code/…@hash（P4-D7）；返回 null = 没转正，照旧拒绝
  * - check(folder, body)：写库前的附加检查（P4 §5 写死的值、§4.4 子树丢了 read），body 是编译后的执行格式 / 源码；返回错误列表
+ * - candidate：存成候选（候选版本实测设计方案 D1），当前版不变；pinCandidate(key) 给子树里不带哈希的引用钉候选（同一次复盘存下的候选）
  *
  * @param {{ library, sandbox, registry }} services
  * @param {'code'|'trees'} folder
@@ -40,7 +41,7 @@ export function capsuleNameProblem(name) {
  * @param {{ rewriteDraft?: (ref: string) => string|null, check?: (folder, body) => string[] }} [hooks]
  * @returns {{ ok: true, ref, hash, created, rewritten? } | { ok: false, errors: string[] }}
  */
-export function saveCapsule({ library, sandbox, registry }, folder, entry, { rewriteDraft = null, check: extraCheck = null } = {}) {
+export function saveCapsule({ library, sandbox, registry }, folder, entry, { rewriteDraft = null, check: extraCheck = null, candidate = false, pinCandidate = null } = {}) {
   const errors = validateSignature(entry?.signature)
   if (errors.length) return { ok: false, errors }
   let body = entry.body
@@ -69,6 +70,16 @@ export function saveCapsule({ library, sandbox, registry }, folder, entry, { rew
         node.ref = to
       })
     }
+    // 候选子树（D1）：引用同一次复盘存下的候选、又没写哈希的，钉到候选
+    if (pinCandidate) {
+      walkSpec(body, (node) => {
+        if (typeof node.ref !== 'string' || node.ref.includes('@') || node.ref.startsWith('task/')) return
+        const hash = pinCandidate(node.ref)
+        if (!hash) return
+        rewritten.push({ id: node.id, from: node.ref, to: `${node.ref}@${hash}` })
+        node.ref = `${node.ref}@${hash}`
+      })
+    }
     // 先查草稿引用再钉：草稿区在任务结束时已关掉，钉 task/ 只会报"找不到草稿"，说不清该怎么办
     const drafts = []
     walkSpec(body, (node) => { if (typeof node.ref === 'string' && node.ref.startsWith('task/')) drafts.push(`[${node.id}] ${node.ref}`) })
@@ -91,7 +102,8 @@ export function saveCapsule({ library, sandbox, registry }, folder, entry, { rew
   }
 
   try {
-    return { ok: true, ...library.write(folder, { ...entry, body }), ...(rewritten.length ? { rewritten } : {}) }
+    const written = candidate ? library.writeCandidate(folder, { ...entry, body }) : library.write(folder, { ...entry, body })
+    return { ok: true, ...written, ...(rewritten.length ? { rewritten } : {}) }
   } catch (error) {
     return { ok: false, errors: [error.message] }
   }

@@ -200,23 +200,50 @@ public class ArenaApi {
         try {
             net.minecraft.world.level.levelgen.structure.BoundingBox field = name.modid.arena.LandArena.fieldBox();
             if (field == null) throw new IllegalStateException("the land field is not built");
+            // 只等"区块在"不够：区块早就在客户端里时（比如上一轮的场地还在视野里），服务器重建场地的方块更新可能还在路上，
+            // 预填会读到旧场地。所以每次都拿服务器上的场地方块和客户端逐格比，完全一致才往下走
+            //（每次重取服务器一侧，随机刻之类的小变化不会卡住）。
             long deadline = System.currentTimeMillis() + 10_000;
+            int dx = field.getXSpan(), dy = field.getYSpan(), dz = field.getZSpan();
             for (;;) {
-                Boolean loaded = AgentWebSocketServer.runOnClient(2_000, "Arena chunks", ref -> {
+                net.minecraft.world.level.block.state.BlockState[] expected = onServer(5_000, server -> {
+                    var level = server.overworld();
+                    var states = new net.minecraft.world.level.block.state.BlockState[dx * dy * dz];
+                    BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+                    int i = 0;
+                    for (int y = 0; y < dy; y++) for (int z = 0; z < dz; z++) for (int x = 0; x < dx; x++) {
+                        states[i++] = level.getBlockState(p.set(field.minX() + x, field.minY() + y, field.minZ() + z));
+                    }
+                    return states;
+                });
+                // [-1] = 区块还没到；[n, x, y, z] = n 格不一致与第一格的位置；[0] = 一致
+                int[] diff = AgentWebSocketServer.runOnClient(2_000, "Arena field sync", ref -> {
                     var level = Minecraft.getInstance().level;
                     if (level == null) return;
                     for (int cx = field.minX() >> 4; cx <= field.maxX() >> 4; cx++) {
                         for (int cz = field.minZ() >> 4; cz <= field.maxZ() >> 4; cz++) {
                             if (!level.getChunkSource().hasChunk(cx, cz)) {
-                                ref.value = false;
+                                ref.value = new int[]{-1};
                                 return;
                             }
                         }
                     }
-                    ref.value = true;
+                    BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+                    int n = 0, fx = 0, fy = 0, fz = 0, i = 0;
+                    for (int y = 0; y < dy; y++) for (int z = 0; z < dz; z++) for (int x = 0; x < dx; x++) {
+                        p.set(field.minX() + x, field.minY() + y, field.minZ() + z);
+                        if (!level.getBlockState(p).equals(expected[i++])) {
+                            if (n++ == 0) { fx = p.getX(); fy = p.getY(); fz = p.getZ(); }
+                        }
+                    }
+                    ref.value = new int[]{n, fx, fy, fz};
                 });
-                if (Boolean.TRUE.equals(loaded)) break;
-                if (System.currentTimeMillis() > deadline) throw new IllegalStateException("client did not load the field chunks within 10s");
+                if (diff != null && diff[0] == 0) break;
+                if (System.currentTimeMillis() > deadline) {
+                    if (diff == null) throw new IllegalStateException("client field check timed out");
+                    if (diff[0] < 0) throw new IllegalStateException("client did not load the field chunks within 10s");
+                    throw new IllegalStateException("client field still differs from the server after 10s: " + diff[0] + " blocks, first at " + diff[1] + "," + diff[2] + "," + diff[3]);
+                }
                 Thread.sleep(100);
             }
             net.minecraft.world.level.levelgen.structure.BoundingBox site = name.modid.arena.LandArena.siteBox(origin);

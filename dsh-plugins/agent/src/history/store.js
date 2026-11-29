@@ -169,7 +169,7 @@ export class TaskHistory {
    * @param {object} [input.training]
    * @returns {object} 写下的记录
    */
-  record({ task, tree = '', assessment = null, predecessors = [], usage = {}, training = null }) {
+  record({ task, tree = '', assessment = null, predecessors = [], usage = {}, training = null, candidates = null }) {
     const taskId = task.taskId
     const profile = this.profile(taskId)
     // 同一个任务再写一次（手动 /bt reflect 补评估）：看过的次数、前驱沿用
@@ -200,6 +200,8 @@ export class TaskHistory {
       assessment: assessment ? { issues, none: assessment.none ?? null, review: assessment.review ?? [] } : null,
       predecessors: [...new Set([...(prev?.predecessors ?? []), ...predecessors])],
       retrieved: prev?.retrieved ?? { count: 0, last: null },
+      // 候选版本实测设计方案 D6：这个任务用到的候选 [{ ref, current, ran }]
+      ...(candidates?.length ? { candidates } : prev?.candidates ? { candidates: prev.candidates } : {}),
       ...(training ? { training } : {})
     }
     this.writeRecord(record)

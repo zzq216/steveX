@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { Bridge, REQUEST_TOOLS, REFLECT_ONLY_TOOLS } from '../src/llm/bridge.js'
+import { Bridge, REQUEST_TOOLS, REFLECT_ONLY_TOOLS, renderOpenIssues } from '../src/llm/bridge.js'
 import { loadPrompts } from '../src/llm/prompts.js'
 import { buildProfile, formatProfile, splitCalls } from '../src/history/profile.js'
 import { TaskHistory } from '../src/history/store.js'
@@ -190,7 +190,7 @@ async function runTask(ctx, turn) {
 test('bridge: the review shows the cost profile; done tasks must be assessed; task_get during planning makes a predecessor that the next review checks', async () => {
   const ctx = setup({ reflect: { onDone: 'always' } })
   const { bridge, executor, tools, history } = ctx
-  assert.ok(REQUEST_TOOLS.plan.includes('task_search') && REQUEST_TOOLS.reflect.includes('task_assess') && !REQUEST_TOOLS.curate.includes('task_search'))
+  assert.ok(REQUEST_TOOLS.plan.includes('task_search') && REQUEST_TOOLS.reflect.includes('task_assess') && REQUEST_TOOLS.curate.includes('task_search'), '整理回合也能看任务记录（2026-11-29）')
   assert.ok(REFLECT_ONLY_TOOLS.includes('task_assess'))
 
   const first = await runTask(ctx, 1)
@@ -299,6 +299,9 @@ test('只列这次能核对的以往问题（2026-11-21）：挂在没执行到�
   assert.equal(history.openIssues(['task-a'])[0].issues.length, 5, '不给 taskId：全列（task_get 等）')
   const checked = history.checkAssessment({ none: 'n', review: [{ record: 'task-a', issue: 4, status: 'open', evidence: 'e' }] }, { taskId: 'task-b', spec: null, predecessors: ['task-a'] })
   assert.ok(checked.errors.some((e) => /对不上待验证的问题/.test(e)), '没列的不能核对')
+  const text = renderOpenIssues([rec])
+  assert.match(text, /\[3\]（以往复盘已核为 open 1 次） n1\.3/, '核为 open 过的标出次数')
+  assert.match(text, /\[0\] n1\.2/, '没核过的不标')
 })
 
 test('profile：旧事件没有 calls.observe 时，Steps / Action 的读取按执行器观察读取算；条件 / Compute 的读取照旧算树的（2026-11-13）', () => {

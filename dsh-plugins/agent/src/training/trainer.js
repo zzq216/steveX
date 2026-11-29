@@ -501,7 +501,8 @@ export class Trainer {
     try {
       const instruction = task.instruction(ctx, picked, this.prompts)
       const t0 = this.now()
-      const planned = this.bridge.startPlanning({ sessionId, instruction })
+      // 候选版本实测设计方案 D3：训练器发起的任务，规划 / 展开 / 修复请求写"优先用候选"
+      const planned = this.bridge.startPlanning({ sessionId, instruction, training: true })
       if (!planned.ok) {
         await this.game.mod.call('arena/finish', { arena, origin })
         return finishRecord({ outcome: 'aborted', error: `startPlanning: ${planned.error}`, setupFailed: true })
@@ -585,9 +586,23 @@ export class Trainer {
         insideArena: final?.insideArena ?? null,
         treeVersions: state.taskEnd?.version ?? null,
         nodeCalls: state.nodeCalls,
-        capsules: [...state.refs].sort()
+        capsules: [...state.refs].sort(),
+        // 候选版本实测设计方案 D6：这一轮执行过的候选（按任务结束时的 manifest，复盘转正 / 放弃之前）
+        ...candidatesRan(this.bridge?.library, state.refs)
       })
       if (state.taskEnd?.result && state.taskEnd.state === 'failed') record.taskResult = state.taskEnd.result
+      // 陆地寻路方案第五稿 Q22：逐 tick 移动记录单独成文件（复盘用 bt_inspect what=motion 查），要在放行复盘之前写好；不进 jsonl
+      if (record.motion !== undefined) {
+        const motion = record.motion
+        delete record.motion
+        if (motion && state.taskId) {
+          try {
+            record.motionFile = this.writeMotion(state.taskId, arena, motion)
+          } catch (error) {
+            this.log(`[train] 写逐 tick 移动记录失败：${error?.message ?? error}`)
+          }
+        }
+      }
       if (!state.taskEnd && !stopped && !timedOut && !doomed) record.error ??= 'planning closed without a tree'
       if (holdsReflect) {
         released = true
@@ -728,6 +743,16 @@ export class Trainer {
     }
   }
 
+  /** 逐 tick 移动记录（陆地寻路方案 Q22）→ <runtime>/training/motion/<taskId>.json。@returns 相对 runtime 的路径；没有 runtime 目录 → null */
+  writeMotion(taskId, arena, motion) {
+    if (!this.runtimeDir) return null
+    const rel = path.join('training', 'motion', `${taskId}.json`)
+    const file = path.join(this.runtimeDir, rel)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ taskId, arena, ...motion }) + '\n')
+    return rel.split(path.sep).join('/')
+  }
+
   write(arena, record) {
     if (!this.runtimeDir) return
     const { setupFailed, ...line } = record
@@ -735,4 +760,17 @@ export class Trainer {
     fs.mkdirSync(dir, { recursive: true })
     fs.appendFileSync(path.join(dir, `${arena}.jsonl`), JSON.stringify(line) + '\n')
   }
+}
+
+/** 这一轮执行过的候选（D6）：refs 是节点退出事件里带的胶囊引用。@returns {{ candidates?: Array<{ ref, current }> }} */
+function candidatesRan(library, refs) {
+  if (!library?.readManifest) return {}
+  const manifest = library.readManifest()
+  const out = []
+  for (const ref of refs ?? []) {
+    const at = ref.lastIndexOf('@')
+    const info = at > 0 ? manifest[ref.slice(0, at)] : null
+    if (info?.candidate && ref.slice(at + 1) === info.candidate) out.push({ ref, current: `${ref.slice(0, at)}@${info.hash}` })
+  }
+  return out.length ? { candidates: out } : {}
 }

@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { TreeError } from '../bt/executor.js'
 import { renderTree, ancestorsOf } from '../bt/overview.js'
@@ -9,6 +10,8 @@ import { walkSpec } from '../bt/build.js'
 import { libraryRows, renderLibrary, checkReason, appendCurateLog, lastDoneCurate, lastCurateSeq, curateScope, renderScope, scopeCounts, treeRefs } from '../capsules/curate.js'
 import { renderTemplate } from './prompts.js'
 import { formatProfile } from '../history/profile.js'
+import { loadMotion, motionSummary, queryMotion } from '../bt/motion.js'
+import { usageSummary } from '../capsules/stats.js'
 
 /**
  * 执行器 ↔ 大模型会话的桥（集成方案 §4）。零 DSH 依赖：会话只通过注入的 deliver / notify 触达。
@@ -58,8 +61,9 @@ const TREE_KNOWLEDGE_TOOLS = Object.freeze(KNOWLEDGE_TOOLS.filter((name) => name
  * 记忆世界的值仍然不给（P2 §4.5）。
  */
 /**
- * 任务历史（任务历史与复盘评估设计方案 H5）：查做过的同类任务。规划、展开、修补、复盘回合可用；整理回合不给。
- * task_assess 只在复盘回合（H2）。
+ * 任务历史（任务历史与复盘评估设计方案 H5）：查做过的同类任务。规划、展开、修补、复盘、整理回合可用
+ * （整理回合 2026-11-29 起也给：胶囊上挂的问题、版本判断都写着出处任务）。task_assess 只在复盘回合（H2）。
+ * task_motion（《以往任务逐tick记录查询设计方案》）：查以往任务的逐 tick 移动记录，只在复盘、整理回合。
  */
 export const HISTORY_TOOLS = Object.freeze(['task_search', 'task_get'])
 const PATCH_TOOLS = Object.freeze([...TREE_KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'bt_view', 'bt_inspect', 'bt_write_code', 'bt_submit_patch', 'bt_abort_task'])
@@ -67,15 +71,15 @@ export const PATCH_TYPES = Object.freeze(['recover', 'escalate', 'failed', 'died
 /** 复盘（P4 §3.2）：任务已结束，没有树可改；bt_inspect 不给 live（由执行器拒绝）。 */
 /** capsule_describe 也给复盘（2026-11-07）：只能改这次任务用到的 / 本次复盘存下的条目的说明，好把实测写进说明 */
 /** capsule_repin（docs/胶囊换引用设计方案.md R6）：只在复盘回合 */
-const REFLECT_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'bt_view', 'bt_inspect', 'capsule_save', 'capsule_repin', 'capsule_describe', 'task_assess', 'bt_reflect_done'])
+const REFLECT_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'task_motion', 'bt_view', 'bt_inspect', 'capsule_save', 'capsule_candidate', 'capsule_repin', 'capsule_describe', 'task_assess', 'bt_reflect_done'])
 /** 只在复盘回合可用的工具（guard 据此拒绝其他回合的调用） */
-export const REFLECT_ONLY_TOOLS = Object.freeze(['capsule_save', 'capsule_repin', 'task_assess', 'bt_reflect_done'])
+export const REFLECT_ONLY_TOOLS = Object.freeze(['capsule_save', 'capsule_candidate', 'capsule_repin', 'task_assess', 'bt_reflect_done'])
 /** 整理（整理方案 §5.4）：接口知识 + 下架 / 改说明 / 结束。不给 capsule_save：不经任务验证的新代码不进库 */
-const CURATE_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, 'capsule_retire', 'capsule_describe', 'bt_curate_done'])
+const CURATE_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'task_motion', 'capsule_retire', 'capsule_describe', 'bt_curate_done'])
 /** 只在整理回合可用的工具（guard 据此拒绝其他回合的调用） */
 export const CURATE_ONLY_TOOLS = Object.freeze(['capsule_retire', 'bt_curate_done'])
 /** 只在复盘 / 整理回合可用的工具（guard 据此拒绝其他回合的调用） */
-export const REVIEW_OR_CURATE_TOOLS = Object.freeze(['capsule_describe'])
+export const REVIEW_OR_CURATE_TOOLS = Object.freeze(['capsule_describe', 'task_motion'])
 export const REQUEST_TOOLS = Object.freeze({
   reflect: REFLECT_TOOLS,
   curate: CURATE_TOOLS,
@@ -113,7 +117,7 @@ export class Bridge {
    * @param {object} [options.curate]    { everyTasks, listLimit }（整理方案 §5.2 / §5.3）
    * @param {(sessionId, message) => boolean} [options.deliverIdle]  等会话空闲再 followup（自动整理可能在别的回合中途触发）；缺省 = deliver
    */
-  constructor({ executor, library, sandbox, prompts, deliver, notify = () => {}, runtimeDir = null, maxInvalidAttempts = 3, releaseTask = () => {}, onBind = () => {}, log = () => {}, now = () => Date.now(), registry = null, reflect = {}, stats = null, curate = {}, deliverIdle = null, history = null, taskUsage = null, openReviewSession = null, notifyIdle = null, reflectHoldMs = 60000 }) {
+  constructor({ executor, library, sandbox, prompts, deliver, notify = () => {}, runtimeDir = null, maxInvalidAttempts = 3, releaseTask = () => {}, onBind = () => {}, log = () => {}, now = () => Date.now(), registry = null, reflect = {}, stats = null, curate = {}, deliverIdle = null, history = null, taskUsage = null, openReviewSession = null, notifyIdle = null, reflectHoldMs = 60000, candidates = {} }) {
     this.executor = executor
     this.library = library
     this.sandbox = sandbox
@@ -126,6 +130,9 @@ export class Bridge {
     this.reflectHolds = new Map()
     this.reflectHoldMs = reflectHoldMs
     this.reflectSeq = 0
+    // 候选版本实测设计方案 D3：训练任务（startPlanning 时标的）的规划 / 展开 / 修复请求写"优先用候选"
+    this.candidateConfig = { prefer: 'training', ...candidates }
+    this.trainingTasks = new Set()
     this.stats = stats
     // 任务历史（任务历史方案）：null = 不记；taskUsage(taskId, sessionId) → { turns, tokens }
     this.history = history
@@ -186,7 +193,7 @@ export class Bridge {
    * - 没给：followup 叫醒会话，规划在一个新回合里进行（/bt task）
    * @returns {{ ok: true, requestId, taskId, text?, tools? } | { ok: false, error: string }}
    */
-  startPlanning({ sessionId, instruction, turn = null }) {
+  startPlanning({ sessionId, instruction, turn = null, training = false }) {
     const goal = typeof instruction === 'string' ? instruction.trim() : ''
     if (!goal) return { ok: false, error: '指令是空的' }
     const task = this.activeTask()
@@ -204,8 +211,10 @@ export class Bridge {
     const req = { requestId, type: 'plan', taskId, sessionId, instruction: goal, invalidAttempts: 0, answered: false, closed: false, createdAt: this.now() }
     this.requests.set(requestId, req)
     this.planning = requestId
+    if (training) this.trainingTasks.add(taskId)
     const text = renderTemplate(this.prompts.requests.plan, {
-      taskId, requestId, instruction: goal, maxAttempts: this.maxInvalidAttempts, skill: this.prompts.skills.outline
+      taskId, requestId, instruction: goal, maxAttempts: this.maxInvalidAttempts, skill: this.prompts.skills.outline,
+      candidates: this.preferCandidatesText(taskId)
     })
     this.log(`[bt] plan ${requestId} (${taskId}): ${goal}`)
 
@@ -257,6 +266,7 @@ export class Bridge {
       blackboard: blackboardView(request.blackboard, { hidden: request.context?.hidden }),
       context: renderExpansionContext(request.context),
       drafts: this.draftRefs().join(', ') || '（无）',
+      candidates: this.preferCandidatesText(taskId),
       maxAttempts: this.maxInvalidAttempts,
       skill: this.prompts.skills.expand
     })
@@ -284,6 +294,7 @@ export class Bridge {
       directory: renderDirectory(directory),
       tree: renderTree(task.spec, { statuses: statusMap(task), mark: nodeId, markLabel: type === 'failed' ? '← 失败' : type === 'died' ? '← 死亡时在跑' : '← 被中断' }),
       drafts: this.draftRefs().join(', ') || '（无）',
+      candidates: this.preferCandidatesText(taskId),
       maxAttempts: this.maxInvalidAttempts,
       skill: this.prompts.skills[PATCH_SKILL[type]]
     })
@@ -454,8 +465,10 @@ export class Bridge {
       predecessors: [...(this.historyViews.get(task.taskId) ?? [])], assessment: null, claimReview: []
     }
     req.versionClaims = this.openVersionClaims(task)
+    // 候选版本实测设计方案 D4：这个任务用过 / 没用到的候选，按发请求时的 manifest 算
+    req.candidateUse = this.candidateUse(task)
     this.requests.set(requestId, req)
-    const directory = buildReflectDirectory(task, { drafts: draftList(req.drafts), sources: this.sourcesOf(task.taskId).length })
+    const directory = buildReflectDirectory(task, { drafts: draftList(req.drafts), sources: this.sourcesOf(task.taskId).length, motion: motionSummary(loadMotion(this.motionFile(task.taskId))) })
     const text = renderTemplate(this.prompts.requests.reflect, {
       requestId, taskId: task.taskId,
       state: task.state,
@@ -471,6 +484,7 @@ export class Bridge {
       profile: this.history ? `${formatProfile(this.history.profile(task.taskId))}\n${renderLlmLine(this.llmUsage(task.taskId, sessionId), this.history.profile(task.taskId))}` : '（没有启用任务历史）',
       review: this.history ? renderOpenIssues(this.history.openIssues(req.predecessors, { taskId: task.taskId })) : '（没有启用任务历史）',
       versionClaims: renderVersionClaims(req.versionClaims),
+      candidates: this.renderCandidateUse(req.candidateUse),
       compare: this.history ? renderCompare({ ...this.history.profile(task.taskId), ...this.llmUsage(task.taskId, sessionId) }, req.predecessors.map((id) => this.history.read(id)).filter(Boolean)) : '（没有启用任务历史）',
       skill: this.prompts.skills.review
     })
@@ -554,7 +568,7 @@ export class Bridge {
    * capsule_save（P4 §4）。
    * @returns {{ ok: true, ref, created, rewritten?, from?, keptLiterals? } | { ok: false, errors: string[] } | { ok: false, error }}
    */
-  saveCapsule({ sessionId, requestId, folder, name, description, from, signature, body, preconditions, replaces, keepLiterals, versionNote }) {
+  saveCapsule({ sessionId, requestId, folder, name, description, from, signature, body, preconditions, replaces, keepLiterals, versionNote, candidate = false, revises }) {
     const check = this.checkRequest(sessionId, requestId, 'reflect')
     if (check.error) return { ok: false, error: check.error }
     const { req } = check
@@ -580,6 +594,22 @@ export class Bridge {
       versionNote = checked.note
     } else if (replaces !== undefined) {
       return { ok: false, errors: [`replaces given, but there is no ${key} in the library yet`] }
+    }
+    // 候选（候选版本实测设计方案 D1）：已有候选时要说清是哪种做法
+    if (candidate !== true && candidate !== false && candidate !== undefined) return { ok: false, errors: ['candidate must be true or false'] }
+    if (revises !== undefined && !candidate) return { ok: false, errors: ['revises only goes with candidate: true (revising the existing candidate)'] }
+    if (candidate && !existing) return { ok: false, errors: [`${key} is not in the library yet: a candidate needs a current version to compete with; save it without candidate`] }
+    const currentCandidate = existing?.candidate ?? null
+    const candidateRan = currentCandidate ? this.candidateRan(req.task, key, currentCandidate) : false
+    if (candidate && currentCandidate) {
+      if (revises === undefined) return { ok: false, errors: [candidateExistsText(key, currentCandidate, candidateRan)] }
+      if (revises !== currentCandidate) return { ok: false, errors: [`revises "${revises}" is not the candidate of ${key} (its candidate is @${currentCandidate})`] }
+      if (candidateRan) return { ok: false, errors: [`${key}@${currentCandidate} ran in this task: decide on it first with capsule_candidate (promote if this run showed it is better than the current version, discard otherwise), then save the new candidate`] }
+    } else if (candidate && revises !== undefined) {
+      return { ok: false, errors: [`${key} has no candidate right now; leave out revises`] }
+    }
+    if (!candidate && currentCandidate && candidateRan) {
+      return { ok: false, errors: [`${key} has a candidate @${currentCandidate} that ran in this task: decide on it first with capsule_candidate (promote / discard), then replace the current version`] }
     }
 
     // 子树的 body 写成了 JSON 文本（同一个参数存代码胶囊时就是源码字符串，容易混）：能解析成对象就照常用，
@@ -618,6 +648,9 @@ export class Bridge {
 
     let hits = []
     const result = saveCapsule({ library: this.library, sandbox: this.sandbox, registry: this.registry }, folder, entry, {
+      candidate: Boolean(candidate),
+      // 候选子树（D1）：引用同一次复盘存下的候选、没写哈希的，钉到候选
+      pinCandidate: candidate && folder === 'trees' ? (ref) => req.candidatesSaved?.get(ref) ?? null : null,
       rewriteDraft: (ref) => {
         const target = parseDraftRef(ref)
         const promoted = target && req.promoted.get(target.name)
@@ -639,17 +672,24 @@ export class Bridge {
     if (draft) req.promoted.set(draft.name, { hash: draft.hash, ref: result.ref })
     if (!req.saved.includes(result.ref)) req.saved.push(result.ref)
     const savedHash = result.ref.slice(result.ref.lastIndexOf('@') + 1)
-    if (existing && savedHash !== replaces) this.library.versions.record(key, savedHash, { parent: replaces, by: req.taskId, note: versionNote })
+    let notice = null
+    if (candidate) {
+      this.library.versions.record(key, savedHash, { parent: replaces, by: req.taskId, note: versionNote, candidate: revises ? { revises } : { at: new Date(this.now()).toISOString() } })
+      if (result.previous) this.library.versions.mark(key, result.previous, { revised: { by: savedHash, at: new Date(this.now()).toISOString() } })
+      ;(req.candidatesSaved ??= new Map()).set(key, savedHash)
+      if (folder === 'code') notice = this.codeOnlyCandidateNotice(key, req)
+    } else if (existing && savedHash !== replaces) this.library.versions.record(key, savedHash, { parent: replaces, by: req.taskId, note: versionNote })
     const keptLiterals = hits.length ? Object.fromEntries(hits.map((h) => [h.path, keepLiterals[h.path]])) : undefined
     this.executor.log(req.taskId, {
       event: 'capsule/saved', requestId, ref: result.ref, folder, from: from ?? undefined,
       replaces: replaces ?? undefined, created: result.created, keptLiterals,
-      versionNote: existing && savedHash !== replaces ? versionNote : undefined
+      versionNote: existing && savedHash !== replaces ? versionNote : undefined,
+      candidate: candidate || undefined, revises: revises ?? undefined
     })
     this.log(`[bt] reflect ${requestId}: saved ${result.ref}`)
     // 换引用方案 §3：存了同名新版，列出最新版还钉着它旧版的子树（只是信息）
-    const pinnedOld = existing && savedHash !== replaces ? this.library.staleDependents(key) : []
-    return { ok: true, ref: result.ref, created: result.created, ...(result.rewritten ? { rewritten: result.rewritten } : {}), ...(fromInfo ? { from: fromInfo } : {}), ...(keptLiterals ? { keptLiterals } : {}), ...(pinnedOld.length ? { pinnedOld } : {}) }
+    const pinnedOld = existing && savedHash !== replaces && !candidate ? this.library.staleDependents(key) : []
+    return { ok: true, ref: result.ref, created: result.created, ...(candidate ? { candidate: true, current: `${key}@${existing.hash}`, ...(result.previous ? { revised: `${key}@${result.previous}` } : {}) } : {}), ...(result.rewritten ? { rewritten: result.rewritten } : {}), ...(fromInfo ? { from: fromInfo } : {}), ...(keptLiterals ? { keptLiterals } : {}), ...(pinnedOld.length ? { pinnedOld } : {}), ...(notice ? { notice } : {}) }
   }
 
   /**
@@ -684,6 +724,11 @@ export class Bridge {
     if (typeof summary !== 'string' || !summary.trim()) return { ok: false, error: 'summary is required: what you saved and why, or why nothing was worth saving' }
     if (this.history && req.task?.state === 'done' && !req.assessment) {
       return { ok: false, error: '任务做成了：先用 task_assess 评估这次的树（成本高、耗时多或容易出错的地方；没有就写 none 和理由），再结束复盘' }
+    }
+    // 候选版本实测设计方案 D4：本任务执行过的候选要先转正或放弃
+    const pending = (req.candidateUse?.ran ?? []).filter((c) => this.library.candidateOf(c.key) === c.hash)
+    if (pending.length) {
+      return { ok: false, error: `本任务执行过这些候选，结束复盘前要用 capsule_candidate 按这次的实测转正或放弃：${pending.map((c) => `${c.key}@${c.hash}`).join('、')}` }
     }
     req.answered = true
     const saved = [...req.saved]
@@ -780,7 +825,8 @@ export class Bridge {
         tree: task.spec ? renderTree(task.spec, { statuses: statusMap(task) }) : '',
         assessment,
         predecessors: predecessors ?? [...(this.historyViews.get(task.taskId) ?? [])],
-        usage
+        usage,
+        ...(reflect?.candidateUse ? { candidates: candidateRows(reflect.candidateUse) } : {})
       })
     } catch (error) {
       this.log(`[bt] history ${task.taskId}: ${error.message}`)
@@ -1016,6 +1062,171 @@ export class Bridge {
     this.sourceReads.set(taskId, list)
     const req = requestId ? this.requests.get(requestId) : null
     if (req) req.sourceReads = (req.sourceReads ?? 0) + 1
+  }
+
+  // ── 候选版本（docs/候选版本实测设计方案.md）────────────────────────────
+
+  /** 候选 key@hash 在这个任务里执行过（有带这个引用的节点退出事件） */
+  candidateRan(task, key, hash) {
+    const ref = `${key}@${hash}`
+    return Boolean(task?.events?.some((e) => e.event === 'node' && e.phase === 'exit' && e.ref === ref))
+  }
+
+  /**
+   * 这个任务涉及的候选（D4）：ran = 执行过的候选；pinnedNotRan = 写进了树、没执行到的候选；
+   * notChosen = 用到的条目有候选、这次用的是当前版。按此刻的 manifest 算。
+   */
+  candidateUse(task) {
+    const manifest = this.library.readManifest()
+    const refs = new Set()
+    if (task?.spec) walkSpec(task.spec, (node) => { if (typeof node.ref === 'string') refs.add(node.ref) })
+    const exits = new Map()
+    for (const e of task?.events ?? []) {
+      if (e.event !== 'node' || e.phase !== 'exit' || typeof e.ref !== 'string') continue
+      refs.add(e.ref)
+      const row = exits.get(e.ref) ?? { runs: 0, successes: 0 }
+      row.runs++
+      if (e.status === 'SUCCESS') row.successes++
+      exits.set(e.ref, row)
+    }
+    const out = { ran: [], pinnedNotRan: [], notChosen: [] }
+    const seen = new Set()
+    for (const ref of refs) {
+      const at = ref.lastIndexOf('@')
+      if (at < 0) continue
+      const key = ref.slice(0, at)
+      const hash = ref.slice(at + 1)
+      const info = manifest[key]
+      if (!info?.candidate || seen.has(`${key}@${hash}`)) continue
+      seen.add(`${key}@${hash}`)
+      if (hash === info.candidate) {
+        const row = exits.get(ref)
+        if (row) out.ran.push({ key, hash, current: info.hash, ...row })
+        else out.pinnedNotRan.push({ key, hash, current: info.hash })
+      } else if (hash === info.hash && !refs.has(`${key}@${info.candidate}`)) {
+        out.notChosen.push({ key, hash: info.candidate, current: info.hash })
+      }
+    }
+    return out
+  }
+
+  /** 复盘请求的"候选"一节（D4）；没有涉及候选 = 空串 */
+  renderCandidateUse(use) {
+    if (!use || (!use.ran.length && !use.pinnedNotRan.length && !use.notChosen.length)) return ''
+    const change = (key, hash) => this.library.versions?.get(key, hash)?.change ?? '（没有记录）'
+    const usage = (ref) => {
+      const entry = this.library.tryGet(ref)
+      const kind = entry?.signature?.returns === 'bool' ? 'condition' : 'compute'
+      return this.stats?.ran?.(ref) ? usageSummary(this.stats.get(ref), kind, ref.slice(0, ref.lastIndexOf('@'))) : '未执行'
+    }
+    const lines = ['## 候选', '']
+    if (use.ran.length) {
+      lines.push('本任务执行过的候选（结束复盘前要用 `capsule_candidate` 转正或放弃；按这次的实测下结论）：')
+      for (const c of use.ran) lines.push(`- ${c.key}@${c.hash}（当前版 @${c.current}）：改动：${change(c.key, c.hash)}；这次执行 ${c.runs} 次、成功 ${c.successes} 次；当前版：${usage(`${c.key}@${c.current}`)}`)
+      lines.push('')
+    }
+    if (use.pinnedNotRan.length) {
+      lines.push('写进了树、但没执行到的候选（不要求下结论）：')
+      for (const c of use.pinnedNotRan) lines.push(`- ${c.key}@${c.hash}（当前版 @${c.current}）：改动：${change(c.key, c.hash)}`)
+      lines.push('')
+    }
+    if (use.notChosen.length) {
+      lines.push('本任务用到的条目有候选，这次用的是当前版：')
+      for (const c of use.notChosen) lines.push(`- ${c.key}@${c.current}：候选 @${c.hash}（改动：${change(c.key, c.hash)}）`)
+      lines.push('')
+    }
+    return `${lines.join('\n')}\n`
+  }
+
+  /** 训练任务的规划 / 展开 / 修复请求里那一句（D3）；不适用或库里没有候选 = 空串 */
+  preferCandidatesText(taskId) {
+    const prefer = this.candidateConfig.prefer
+    if (prefer === 'off' || (prefer === 'training' && !this.trainingTasks.has(taskId))) return ''
+    if (!Object.values(this.library.readManifest()).some((info) => info.candidate && !info.retired)) return ''
+    return '**候选版本**：胶囊库里有候选版本的胶囊（`capsule_search` 结果标 `candidate`），优先用候选：写 `名字@candidate`。候选和原版的区别用 `capsule_get` 的 `against` 查。\n\n'
+  }
+
+  /** 只存了候选代码（D1）：库里用到它的子树都钉着当前版、这次复盘又没存那些子树的候选 → 提醒一句 */
+  codeOnlyCandidateNotice(key, req) {
+    const users = []
+    for (const [treeKey, info] of Object.entries(this.library.readManifest())) {
+      if (!treeKey.startsWith('trees/') || info.retired || req.candidatesSaved?.has(treeKey)) continue
+      const entry = this.library.tryGet(`${treeKey}@${info.hash}`)
+      if (!entry) continue
+      let uses = false
+      walkSpec(entry.body, (node) => { if (typeof node.ref === 'string' && node.ref.startsWith(`${key}@`)) uses = true })
+      if (uses) users.push(treeKey)
+    }
+    if (!users.length) return null
+    return `${key} 在 ${users.join('、')} 里用到，那些子树钉着当前版；要让候选跑到，同时存它们的候选（子树里不写哈希的 ${key} 会自动钉到这个候选）`
+  }
+
+  /**
+   * capsule_candidate（D4）：转正或放弃一个候选。只在复盘回合；转正要求它在本任务里执行过。
+   * @returns {{ ok: true, key, hash, action, current?, pinnedOld? } | { ok: false, error }}
+   */
+  decideCandidate({ sessionId, requestId, ref, action, reason }) {
+    const check = this.checkRequest(sessionId, requestId, 'reflect')
+    if (check.error) return { ok: false, error: check.error }
+    const { req } = check
+    if (action !== 'promote' && action !== 'discard') return { ok: false, error: 'action must be "promote" or "discard"' }
+    const why = typeof reason === 'string' ? reason.trim() : ''
+    if (!why) return { ok: false, error: 'reason is required: what this task\'s run showed' }
+    const key = typeof ref === 'string' ? ref.replace(/@.*$/, '') : ''
+    const info = this.library.readManifest()[key]
+    if (!info) return { ok: false, error: `no capsule named ${key || JSON.stringify(ref)}` }
+    if (!info.candidate) return { ok: false, error: `${key} has no candidate` }
+    const hash = info.candidate
+    const at = new Date(this.now()).toISOString()
+    if (action === 'promote') {
+      if (!this.candidateRan(req.task, key, hash)) return { ok: false, error: `${key}@${hash} did not run in this task: only a candidate this task ran can be promoted (there is no measurement to go on)` }
+      const promoted = this.library.promoteCandidate(key)
+      this.library.versions.mark(key, hash, { promoted: { at, by: req.taskId, reason: why } })
+      const pinnedOld = this.library.staleDependents(key)
+      this.executor.log(req.taskId, { event: 'capsule/candidate', requestId, ref: `${key}@${hash}`, action, reason: why })
+      return { ok: true, key, hash, action, current: `${key}@${promoted.hash}`, parent: `${key}@${promoted.parent}`, ...(pinnedOld.length ? { pinnedOld } : {}) }
+    }
+    this.library.clearCandidate(key)
+    this.library.versions.mark(key, hash, { discarded: { at, by: req.taskId, reason: why } })
+    this.executor.log(req.taskId, { event: 'capsule/candidate', requestId, ref: `${key}@${hash}`, action, reason: why })
+    return { ok: true, key, hash, action, current: `${key}@${info.hash}` }
+  }
+
+  /** 陆地寻路方案 Q22：训练器写的逐 tick 移动记录（<runtime>/training/motion/<taskId>.json）；没有 runtime 目录 → null */
+  motionFile(taskId) {
+    return this.runtimeDir && taskId ? path.join(this.runtimeDir, 'training', 'motion', `${taskId}.json`) : null
+  }
+
+  /**
+   * task_motion（《以往任务逐tick记录查询设计方案》M1）：任意一个任务的逐 tick 记录，查法同 bt_inspect what=motion。
+   * ms 能对上那个任务的 task/start（runtime/tasks/<taskId>/events.jsonl）就从它起算，对不上按本轮训练开始算。
+   */
+  taskMotion({ taskId, from = null, to = null } = {}) {
+    if (typeof taskId !== 'string' || !/^task-[\w-]+$/.test(taskId)) return { ok: false, error: 'taskId 要写任务 id，如 "task-20261129125850-1"（task_search 结果里的）' }
+    const data = loadMotion(this.motionFile(taskId))
+    if (!data) return { ok: false, error: `${taskId} 没有逐 tick 移动记录：只有陆地寻路训练场的轮次有，已归档的也没有` }
+    return queryMotion(data, { from, to }, { taskStartMs: this.taskStartMsOf(taskId) })
+  }
+
+  /** task_get 用：有逐 tick 记录 → { from, to, rows }，没有 → null */
+  motionSummaryOf(taskId) {
+    return motionSummary(loadMotion(this.motionFile(taskId)))
+  }
+
+  /** 以往任务 task/start 的时刻（epoch 毫秒）：读 runtime/tasks/<taskId>/events.jsonl；读不到 → null */
+  taskStartMsOf(taskId) {
+    const file = this.runtimeDir ? path.join(this.runtimeDir, 'tasks', taskId, 'events.jsonl') : null
+    if (!file || !fs.existsSync(file)) return null
+    try {
+      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        if (!line.includes('"task/start"')) continue
+        const at = Date.parse(JSON.parse(line).at)
+        return Number.isFinite(at) ? at : null
+      }
+    } catch {
+      return null
+    }
+    return null
   }
 
   /** E1：这个任务的回合查过的源码 */
@@ -1271,6 +1482,13 @@ export class Bridge {
       if (!req) return { ok: false, error: 'sources 只在复盘回合可看（规划 / 展开 / 修复回合查过的源码，就在你自己的对话里）' }
       const reads = this.sourcesOf(req.taskId)
       return { ok: true, what: 'sources', value: { total: reads.length, reads } }
+    }
+    // Q22：逐 tick 移动记录，只在陆地训练场那一轮的复盘里有
+    if (args?.what === 'motion') {
+      if (!req) return { ok: false, error: 'motion 只在陆地寻路训练场那一轮的复盘里可看' }
+      const data = loadMotion(this.motionFile(req.taskId))
+      if (!data) return { ok: false, error: '这个任务没有逐 tick 移动记录（只有陆地寻路训练场的轮次有）' }
+      return queryMotion(data, args, { taskStartMs: taskStartMs(req.task) })
     }
     if (req) return this.executor.inspect(args, { task: req.task, reflect: true })
     const result = await this.executor.inspect(args)
@@ -1692,14 +1910,49 @@ function renderLlmLine(usage, profile) {
   return `LLM 回合：规划（发请求到交树）${sec(usage.planMs)}，执行中等 LLM（展开 / 修补）${sec(profile?.waitMs)}；规划 / 展开 / 修补回合 token ${usage.tokens?.total ?? '?'}（复盘回合不在内）`
 }
 
-/** 复盘请求里"前驱的待验证问题"一段（H7）。 */
-function renderOpenIssues(records) {
+/**
+ * 复盘请求里"前驱的待验证问题"一段（H7）。
+ * 以往复盘已经核为 open 过的，标出次数（2026-11-29）：skills/review.md 要求这种问题这次落地成候选、或给出设想行不通的证据。
+ */
+export function renderOpenIssues(records) {
   if (records.length === 0) return '（没有：这次规划 / 展开 / 修补时没有用 task_get 参考过以往任务，或参考的任务没有待验证的问题）'
   const lines = ['（`task_assess` 的 review 里每条写 { record: "<任务 id>", issue: <方括号里的序号>, status, evidence }）']
   for (const rec of records) {
     lines.push(`${rec.taskId}（${rec.goal}）`)
-    for (const issue of rec.issues) lines.push(`  [${issue.index}] ${issue.where}（${issue.kind}）：${issue.problem}；证据：${issue.evidence}${issue.idea ? `；当时的设想：${issue.idea}` : ''}`)
+    for (const issue of rec.issues) {
+      const opens = (issue.reviews ?? []).filter((r) => r.status === 'open').length
+      const mark = opens ? `（以往复盘已核为 open ${opens} 次）` : ''
+      lines.push(`  [${issue.index}]${mark} ${issue.where}（${issue.kind}）：${issue.problem}；证据：${issue.evidence}${issue.idea ? `；当时的设想：${issue.idea}` : ''}`)
+    }
     if (rec.omitted) lines.push(`  （另有 ${rec.omitted} 条待验证的没列：挂在这次没执行到的胶囊上，或已被以往复盘多次核为 open。这次不用核对，task_get 里照样看得到）`)
   }
   return lines.join('\n')
+}
+
+/** 本任务 task/start 事件的时刻（epoch 毫秒）；内存里的事件被挤掉了就用 startedAt */
+function taskStartMs(task) {
+  const start = (task?.events ?? []).find((e) => e.event === 'task/start')
+  const at = start ? Date.parse(start.at) : NaN
+  if (Number.isFinite(at)) return at
+  return typeof task?.startedAt === 'number' ? task.startedAt : null
+}
+
+/** 已有候选时 capsule_save 不说清做法（D1）：列出几种做法 */
+function candidateExistsText(key, hash, ran) {
+  return [
+    `${key} already has a candidate @${hash}. Say which of these you mean:`,
+    ran
+      ? `- it ran in this task: first decide on it with capsule_candidate (promote if this run showed it is better than the current version, discard otherwise), then save the new candidate (after promote, replaces = the new current version; after discard, replaces = the current version and say in versionNote.change which discarded candidate it builds on)`
+      : `- build on it (it has not run yet): resubmit with revises: "${hash}" and carry its changes over; versionNote.change lists all changes against the current version and says "修订自 @${hash}"`,
+    ...(ran ? [] : [`- a different idea that conflicts with it: discard it first with capsule_candidate (say why), then save the new candidate`]),
+    `- not sure yet: record the idea in task_assess and leave the candidate as it is`
+  ].join('\n')
+}
+
+/** 任务历史里的候选一栏（D6） */
+function candidateRows(use) {
+  return [
+    ...use.ran.map((c) => ({ ref: `${c.key}@${c.hash}`, current: `${c.key}@${c.current}`, ran: true })),
+    ...use.pinnedNotRan.map((c) => ({ ref: `${c.key}@${c.hash}`, current: `${c.key}@${c.current}`, ran: false }))
+  ]
 }

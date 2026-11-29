@@ -21,6 +21,9 @@ export function reflectTools({ bridge }) {
         '- 库里已有同名条目时必须写 replaces（它最新版的 hash），表示有意替换；否则换个名字',
         '- 写 replaces 时 versionNote 必填：change = 相对旧版改了什么；claims = 1–3 条 { better: new | old, when, basis: measured | inferred, evidence? }，各写一种情况下哪一版更好（新版更好的情况、旧版更好的情况都可以写）；旧版没有更好的情况（如纯修错）就不写 claims、写 none 说明为什么。when 写执行前或执行时能观察到的条件（材料分几堆、产量、界面开没开、2x2 / 3x3……）；比较成本以 mod 调用次数为准，执行时间受服务端与网络影响，不能单独作为依据。basis = measured 时 evidence 写哪个任务、什么数字；inferred = 推测（包括还没跑过的代码的预期），写清依据的道理即可，不用估算具体数字。这些判断以后用到相关版本的任务会实测核对',
         '- description 写"做什么、什么前提下用"；相对旧版的改动与各次实测写在 versionNote 里，不写进 description',
+        '- candidate: true：存成同名候选（要写 replaces = 当前版的 hash 和 versionNote），当前版不变。树里写 "名字@candidate" 就用候选；训练任务里规划会优先用候选。每个名字同时只有一个候选',
+        '- 这个名字已经有候选时：本任务执行过它，先用 capsule_candidate 转正或放弃再存；没执行过，在它基础上改就写 revises（它的 hash），把它的改动一并带上；思路冲突就先用 capsule_candidate 放弃它',
+        '- 候选子树里引用同一次复盘存下的候选、又没写 hash 的，自动钉到那个候选；只存候选代码时，用到它的子树还钉着当前版，要让候选跑到就同时存那些子树的候选',
         '- 字面量和这次任务里观察到的值相同（快照里的格子号、坐标、物品 id，查询 / 初始黑板里的值）会被拒绝：改成参数或读取；确实是常量就写进 keepLiterals，每条带理由（键照抄被拒时给的位置）。代码只比字符串'
       ].join('\n'),
       parameters: {
@@ -34,11 +37,31 @@ export function reflectTools({ bridge }) {
         preconditions: { type: 'array', items: { type: 'string' }, description: '可选：适用条件' },
         replaces: { type: 'string', description: '替换库里已有的同名条目时：它当前最新版的 hash' },
         keepLiterals: { type: 'object', additionalProperties: true, description: '确认保留的字面量 { "<被拒时给出的位置>": "为什么是常量" }' },
-        versionNote: { type: 'json', description: '写 replaces 时必填：{ change, claims: [{ better: "new"|"old", when, basis: "measured"|"inferred", evidence? }] } 或 { change, none }' }
+        versionNote: { type: 'json', description: '写 replaces 时必填：{ change, claims: [{ better: "new"|"old", when, basis: "measured"|"inferred", evidence? }] } 或 { change, none }' },
+        candidate: { type: 'boolean', description: 'true = 存成同名候选，当前版不变（要写 replaces 与 versionNote）' },
+        revises: { type: 'string', description: '修订现有的候选时：它的 hash（只在它本任务没执行过时可以）' }
       },
       output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(renderSave(value)) },
       async execute(args, exec) {
         return JSON.parse(JSON.stringify(bridge.saveCapsule({ sessionId: sessionOf(exec), ...args })))
+      }
+    },
+    {
+      name: 'capsule_candidate',
+      description: [
+        '给一个候选版本下结论：promote = 转正（当前版换成候选，原当前版成为它的上一版）；discard = 放弃（候选清空，版本文件留着）。',
+        '- 本任务执行过的候选，结束复盘前必须下结论；转正只能转本任务执行过的（要有实测依据）',
+        '- reason 写这次的实测说明了什么；放弃时写清是思路不行还是参数 / 实现不行，"没有收益"要用覆盖候选主要动作的实测（如它走的每一段的整段数据），不凭某一个时刻的读数'
+      ].join('\n'),
+      parameters: {
+        requestId: { type: 'string', required: true, description: '复盘请求 id，如 "c1"' },
+        ref: { type: 'string', required: true, description: '胶囊名字，如 "trees/walk.points-in-order"' },
+        action: { type: 'string', enum: ['promote', 'discard'], required: true, description: 'promote = 转正，discard = 放弃' },
+        reason: { type: 'string', required: true, description: '这次的实测说明了什么' }
+      },
+      output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(renderCandidate(value)) },
+      async execute(args, exec) {
+        return JSON.parse(JSON.stringify(bridge.decideCandidate({ sessionId: sessionOf(exec), requestId: args.requestId, ref: args.ref, action: args.action, reason: args.reason })))
       }
     },
     {
@@ -89,14 +112,22 @@ function renderRepin(value) {
   return `没有换：${value.error}`
 }
 
+function renderCandidate(value) {
+  if (!value.ok) return `没有处理：${value.error}`
+  const lines = [value.action === 'promote' ? `已转正：${value.key}@${value.hash}（原当前版 ${value.parent} 成为它的上一版）` : `已放弃：${value.key}@${value.hash}（当前版仍是 ${value.current}）`]
+  if (value.pinnedOld) lines.push(`最新版还钉着它旧版的子树：${pinnedText(value.pinnedOld)}`)
+  return lines.join('\n')
+}
+
 function renderSave(value) {
   if (value.ok) {
-    const lines = [`已存：${value.ref}${value.created ? '' : '（库里已有完全相同的条目，没有新写）'}`]
-    if (value.rewritten) lines.push(`草稿引用已换成转正后的条目：${value.rewritten.map((r) => `${r.id} ${r.from} → ${r.to}`).join('；')}`)
+    const lines = [`已存：${value.ref}${value.candidate ? `（候选；当前版仍是 ${value.current}${value.revised ? `；顶替了修订前的候选 ${value.revised}` : ''}）` : ''}${value.created ? '' : '（库里已有完全相同的条目，没有新写）'}`]
+    if (value.rewritten) lines.push(`引用已换：${value.rewritten.map((r) => `${r.id} ${r.from} → ${r.to}`).join('；')}`)
     if (value.from?.node) lines.push(`出处 ${value.from.node}：这次任务里执行 ${value.from.runs} 次，成功 ${value.from.successes} 次`)
     if (value.from?.draft) lines.push(`转正自 ${value.from.draft}`)
     if (value.keptLiterals) lines.push(`保留的字面量：${Object.keys(value.keptLiterals).join(', ')}`)
     if (value.pinnedOld) lines.push(`最新版还钉着它旧版的子树：${pinnedText(value.pinnedOld)}`)
+    if (value.notice) lines.push(`提醒：${value.notice}`)
     return lines.join('\n')
   }
   if (value.errors) return `没有存：\n${value.errors.map((e) => `- ${e}`).join('\n')}\n请修正后重交（不计次数）。`

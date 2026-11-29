@@ -1,5 +1,6 @@
 import { JSON_OUTPUT, textBlocks, sessionOf } from './shared.js'
 import { renderDirectory, INSPECT_KINDS, ALL_STATE_SOURCES } from '../bt/evidence.js'
+import { MOTION_MAX_BYTES, MOTION_MAX_TICKS } from '../bt/motion.js'
 
 /**
  * 看树与提交（集成方案 §5.1）：bt_view、bt_inspect、bt_submit_tree、bt_submit_expansion、bt_submit_patch、bt_abort_task。
@@ -42,6 +43,7 @@ export function treeTools({ bridge, maxOutputChars, inspectMaxBytes = 8000 }) {
         '- versions：本任务读过的记忆数据源的版本',
         '- tree：树的版本链。不给 version = 版本表（每一版从哪来：大纲 / 展开 / 修复）；给 version = 那一版的树；再给 against（另一个版本号）= 两版之差',
         '- sources：本任务的规划 / 展开 / 修复回合查过的 MC 源码（文件 + 行号 / 搜索模式 + 命中数，按时间排；原文用 mc_source_read 看）。只在复盘回合',
+        `- motion：逐 tick 移动记录（每 tick 的位置、水平速度、朝向、在不在地上、是否疾跑、按着的键），只在陆地寻路训练场那一轮的复盘里有。不给 from / to = 概览（覆盖的 tick 范围、按键变化表、本轮的事件 tick）；给 from / to（tick）= 逐 tick 的行，一次最多 ${MOTION_MAX_TICKS} tick`,
         '复盘已结束的任务时没有 live，eval 要给 at（任务过程中的快照）。',
         '记忆世界（方块、实体、配方）的值这里看不到：树要用到就在树里查。'
       ].join('\n'),
@@ -56,9 +58,11 @@ export function treeTools({ bridge, maxOutputChars, inspectMaxBytes = 8000 }) {
         sources: { type: 'array', items: { type: 'string', enum: [...ALL_STATE_SOURCES] }, description: 'snapshot / live：只要这些来源' },
         id: { type: 'string', description: 'node / eval：节点 id；blackboard：use 节点 id（看子树的黑板）' },
         at: { type: 'string', description: 'eval：用这份快照求值（缺省 = 现在读）' },
-        keys: { type: 'array', items: { type: 'string' }, description: 'blackboard：要看的键' }
+        keys: { type: 'array', items: { type: 'string' }, description: 'blackboard：要看的键' },
+        from: { type: 'integer', description: 'motion：从哪个 tick 起' },
+        to: { type: 'integer', description: 'motion：到哪个 tick（含）' }
       },
-      output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(value.ok ? capBytes(JSON.stringify(value.value, null, 1), inspectMaxBytes) : `没有结果：${value.error}`) },
+      output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(value.ok ? capBytes(JSON.stringify(value.value, null, 1), value.what === 'motion' ? Math.max(inspectMaxBytes, MOTION_MAX_BYTES) : inspectMaxBytes) : `没有结果：${value.error}`) },
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         // DSH 只收无损 JSON（undefined、NaN、函数都不行）：快照来自 mod、节点定义来自树，统一过一遍 JSON

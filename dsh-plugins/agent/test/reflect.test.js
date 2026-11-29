@@ -2,11 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 
-import { Bridge, REQUEST_TOOLS } from '../src/llm/bridge.js'
+import { Bridge, REQUEST_TOOLS, REVIEW_OR_CURATE_TOOLS } from '../src/llm/bridge.js'
 import { loadPrompts } from '../src/llm/prompts.js'
 import { findLiterals, checkLiterals, collectEvidence } from '../src/capsules/literals.js'
 import { diffSpecs } from '../src/bt/diff.js'
-import { makeRuntime, runUntil } from './helpers.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { makeRuntime, runUntil, tempDir } from './helpers.js'
+import { queryMotion, keysText, MOTION_MAX_TICKS } from '../src/bt/motion.js'
 
 const prompts = loadPrompts(fileURLToPath(new URL('../prompts', import.meta.url)))
 
@@ -44,12 +47,12 @@ const CAPSULE_BODY = {
 }
 const CAPSULE_SIGNATURE = { inputs: { n: { type: 'int', required: true } } }
 
-function setup({ reflect = {}, openReviewSession = null, notifyIdle = null } = {}) {
+function setup({ reflect = {}, openReviewSession = null, notifyIdle = null, runtimeDir = null } = {}) {
   const rt = makeRuntime()
   const delivered = []
   const notified = []
   const bridge = new Bridge({
-    executor: rt.executor, library: rt.library, sandbox: rt.sandbox, registry: rt.registry, prompts, reflect, openReviewSession, notifyIdle,
+    executor: rt.executor, library: rt.library, sandbox: rt.sandbox, registry: rt.registry, prompts, reflect, openReviewSession, notifyIdle, runtimeDir,
     deliver: (sessionId, message) => { delivered.push({ sessionId, ...message }); return true },
     notify: (sessionId, message) => notified.push({ sessionId, ...message })
   })
@@ -581,4 +584,124 @@ test('复盘等训练场判定（弓箭训练场设计方案 Q13）：登记后�
   assert.equal(off.notified.length, 1)
   const plain = await finished()
   assert.doesNotMatch(plain.review.text, /训练场判定/)
+})
+
+// ── 逐 tick 移动记录（陆地寻路方案第五稿 Q22）──────────────────────────────────
+
+/** [tick, ms（本轮开始后）, x, y, z, yaw, flags, keys]：tick 10–259，第 20 tick 起按前进 + 疾跑，第 200 tick 松开 */
+function motionRows() {
+  const rows = []
+  let x = 100
+  for (let t = 10; t < 260; t++) {
+    const keys = t >= 20 && t < 200 ? 65 : 0
+    if (t > 20 && t <= 205) x += 0.286
+    rows.push([t, t * 50, Math.round(x * 1000) / 1000, 101, 200, -90, 1 | (keys & 64 ? 2 : 0), keys])
+  }
+  return rows
+}
+
+test('motion 查询：概览给范围、对齐 task/start 的 ms、按键变化表和事件 tick；按范围给逐 tick 的行，一次最多 100 tick，速度用相邻两行的位置差算', () => {
+  const data = { taskId: 't', startMs: 1_000_500, rows: motionRows(), moments: [{ tick: 21, what: '开始移动' }, { tick: 240, what: '到达终点' }] }
+  assert.equal(keysText(65), 'up+sprint')
+  assert.equal(keysText(0), '-')
+  assert.equal(keysText(127), 'up+down+left+right+jump+sneak+sprint')
+
+  const overview = queryMotion(data, {}, { taskStartMs: 1_000_000 })
+  assert.equal(overview.ok, true)
+  assert.deepEqual(overview.value.ticks, { from: 10, to: 259 })
+  assert.equal(overview.value.rows, 250)
+  assert.equal(overview.value.taskStart, new Date(1_000_000).toISOString())
+  assert.deepEqual(overview.value.keyChanges.rows, ['10 1000 -', '20 1500 up+sprint', '200 10500 -'], 'ms 换成从 task/start 起算（+500）')
+  assert.deepEqual(overview.value.moments, ['21 开始移动', '240 到达终点'])
+
+  const page = queryMotion(data, { from: 198, to: 203 }, { taskStartMs: 1_000_000 })
+  assert.equal(page.value.columns, 'tick ms x y z v yaw ground sprinting extra keys')
+  assert.equal(page.value.rows.length, 6)
+  assert.match(page.value.rows[0], /^198 10400 \S+ 101 200 5\.72 -90 1 1 0 up\+sprint$/)
+  assert.match(page.value.rows[2], /^200 10500 \S+ 101 200 5\.72 -90 1 0 0 -$/)
+  assert.equal(page.value.next, undefined)
+  assert.ok(page.value.notes.some((n) => /客户端和服务器的 tick 不严格同步/.test(n) && /extra 写 1/.test(n)))
+
+  const long = queryMotion(data, { from: 10, to: 259 })
+  assert.equal(long.value.rows.length, MOTION_MAX_TICKS)
+  assert.match(long.value.next, /from=110/)
+  assert.match(long.value.rows[0], /^10 500 100 101 200 - /, '第一行没有上一行，v 写 -；对不上 task/start 时 ms 按本轮算')
+  assert.match(long.value.notes[0], /本轮训练开始/)
+  assert.equal(queryMotion(data, { to: 30 }).value.rows.length, 21, '只给 to：往前最多 100 tick，从记录开头截起')
+
+  assert.match(queryMotion(data, { from: 300, to: 400 }).error, /记录覆盖 tick 10–259/)
+  assert.match(queryMotion(data, { from: 50, to: 40 }).error, /小于/)
+  assert.match(queryMotion(data, { from: 1.5 }).error, /整数/)
+})
+
+test('motion 查询：同一个服务器 tick 里先收到的位置（标志 4）另占一行，extra 写 1；两行之间按一步算速度（《陆地判定按移动包设计方案》J2）', () => {
+  const rows = [
+    [10, 500, 100, 101, 200, -90, 3, 65],
+    [11, 550, 100.28, 101, 200, -90, 3 | 4, 65], // 同一 tick 里先收到
+    [11, 551, 100.56, 101, 200, -90, 3, 65],
+    [12, 600, 100.56, 101, 200, -90, 3, 65] // 这个 tick 没有新位置
+  ]
+  const page = queryMotion({ taskId: 't', startMs: 0, rows }, { from: 10, to: 12 })
+  assert.deepEqual(page.value.rows.map((r) => r.split(' ').slice(0, 1).concat(r.split(' ').slice(5, 6), r.split(' ').slice(9, 10))), [
+    ['10', '-', '0'],
+    ['11', '5.60', '1'],
+    ['11', '5.60', '0'],
+    ['12', '0.00', '0']
+  ])
+})
+
+test('task_motion：查以往任务的逐 tick 记录，ms 对齐那个任务的 task/start；没有记录 / id 不对时说明；只在复盘、整理回合（《以往任务逐tick记录查询设计方案》）', () => {
+  const runtimeDir = tempDir('stevex-task-motion-')
+  const { bridge } = setup({ runtimeDir })
+  const taskId = 'task-20991231000000-1'
+  const motionFile = path.join(runtimeDir, 'training', 'motion', `${taskId}.json`)
+  fs.mkdirSync(path.dirname(motionFile), { recursive: true })
+  fs.writeFileSync(motionFile, JSON.stringify({ taskId, arena: 'route', startMs: 1_000_500, rows: motionRows(), moments: [{ tick: 21, what: '开始移动' }] }))
+  const eventsFile = path.join(runtimeDir, 'tasks', taskId, 'events.jsonl')
+  fs.mkdirSync(path.dirname(eventsFile), { recursive: true })
+  fs.writeFileSync(eventsFile, JSON.stringify({ seq: 1, at: new Date(1_000_000).toISOString(), taskId, event: 'task/start' }) + '\n')
+
+  const overview = bridge.taskMotion({ taskId })
+  assert.equal(overview.ok, true, overview.error)
+  assert.deepEqual(overview.value.keyChanges.rows.slice(0, 2), ['10 1000 -', '20 1500 up+sprint'], 'ms 从那个任务的 task/start 起算（+500）')
+  assert.equal(bridge.taskMotion({ taskId, from: 20, to: 22 }).value.rows.length, 3)
+  assert.deepEqual(bridge.motionSummaryOf(taskId), { from: 10, to: 259, rows: 250 })
+
+  fs.rmSync(eventsFile)
+  assert.match(bridge.taskMotion({ taskId }).value.notes[0], /本轮训练开始/, '读不到 task/start：按本轮训练开始算')
+  assert.match(bridge.taskMotion({ taskId: 'task-20991231000000-2' }).error, /没有逐 tick 移动记录/)
+  assert.match(bridge.taskMotion({ taskId: '../x' }).error, /taskId 要写任务 id/)
+  assert.equal(bridge.motionSummaryOf('task-20991231000000-2'), null)
+
+  for (const type of ['reflect', 'curate']) assert.ok(REQUEST_TOOLS[type].includes('task_motion'), type)
+  for (const type of ['plan', 'expand', 'failed']) assert.ok(!REQUEST_TOOLS[type].includes('task_motion'), type)
+  assert.ok(REQUEST_TOOLS.curate.includes('task_get') && REQUEST_TOOLS.curate.includes('task_search'), '整理回合也能看任务记录')
+  assert.ok(REVIEW_OR_CURATE_TOOLS.includes('task_motion'), 'guard：别的回合调用被拒')
+})
+
+test('motion 在复盘回合里查本任务的记录文件；不在复盘回合、或这个任务没有记录时说明原因；复盘目录列上', async () => {
+  const runtimeDir = tempDir('stevex-motion-')
+  const ctx = setup({ runtimeDir })
+  const { bridge, executor, claim } = ctx
+  const plan = await planAndExpand(ctx)
+  assert.match((await bridge.inspect({ what: 'motion' }, { sessionId: 's1' })).error, /只在陆地寻路训练场那一轮的复盘里/)
+  const file = path.join(runtimeDir, 'training', 'motion', `${plan.taskId}.json`)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const start = executor.task.events.find((e) => e.event === 'task/start')
+  fs.writeFileSync(file, JSON.stringify({ taskId: plan.taskId, arena: 'route', startMs: Date.parse(start.at) + 200, rows: motionRows(), moments: [] }))
+  await runUntil(executor, () => executor.task.state === 'done')
+  const review = ctx.delivered.at(-1)
+  assert.match(review.text, /逐 tick 移动记录（bt_inspect what=motion）：tick 10–259，共 250 行/)
+  claim(3)
+  const overview = await bridge.inspect({ what: 'motion' }, { sessionId: 's1' })
+  assert.equal(overview.ok, true, overview.error)
+  assert.deepEqual(overview.value.keyChanges.rows.slice(0, 2), ['10 700 -', '20 1200 up+sprint'], 'ms 对齐本任务的 task/start')
+  const rows = await bridge.inspect({ what: 'motion', from: 20, to: 22 }, { sessionId: 's1' })
+  assert.equal(rows.value.rows.length, 3)
+
+  // 没有记录文件的任务（不是陆地训练场）：目录里没有这一行，查询说明原因
+  const plain = await finished()
+  assert.doesNotMatch(plain.review.text, /逐 tick 移动记录（bt_inspect what=motion）/)
+  plain.claim(3)
+  assert.match((await plain.bridge.inspect({ what: 'motion' }, { sessionId: 's1' })).error, /这个任务没有逐 tick 移动记录/)
 })

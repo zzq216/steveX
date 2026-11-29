@@ -26,6 +26,8 @@ export function createRuntime(config, deps = {}) {
     capsules: { library: capsules.library, sandbox: capsules.sandbox, maxDepth: config.maxCapsuleDepth },
     config: {
       tickMs: config.tickMs,
+      wakeOnSettle: config.wakeOnSettle,
+      wakeMaxPerBeat: config.wakeMaxPerBeat,
       maxExpansionNodes: config.maxExpansionNodes,
       maxInvalidAttempts: config.maxInvalidAttempts,
       maxValueBytes: config.maxValueBytes,

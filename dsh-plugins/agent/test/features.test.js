@@ -5,6 +5,8 @@ import { FakeMod, allRecipes } from './fake_mod.js'
 import { buildReflectDirectory, renderReflectDirectory } from '../src/bt/evidence.js'
 import { makeRuntime, runUntil } from './helpers.js'
 import { blackboardView, renderExpansionContext } from '../src/llm/bridge.js'
+import { normalizeConfig } from '../src/config.js'
+import { GameState } from '../src/game/state.js'
 
 // ── ForEach ─────────────────────────────────────────────────────────────────
 
@@ -320,6 +322,133 @@ test('可观测性：每个 Steps / Action 前后的差异进事件日志；expe
   const failed = requests.at(-1)
   assert.equal(failed.type, 'failed')
   assert.equal(failed.evidence.observed.nodeId, 'n1.3')
+})
+
+test('可观测性：只有移动按键、视角命令（和 wait）的节点不观察；混进别的命令、没按移动键时只有 wait 的照旧；expect 照样在执行后读（陆地寻路方案 Q21）', async () => {
+  const mod = new FakeMod({ inventory: { 0: ['oak_log', 2] } })
+  const { executor, events } = makeRuntime({ mod, config: { observe: { enabled: true } } })
+  executor.startTask({ tree: { seq: 's', do: [
+    { steps: '起跑再松开', do: [['key/up', { pressed: true }], ['key/sprint', { pressed: true }], ['wait', 0], ['key/up', { pressed: false }], ['key/sprint', { pressed: false }]] },
+    { act: 'camera/look-at', params: { x: 3, y: 64, z: 5 } },
+    { steps: '混进使用键', do: [['key/up', { pressed: true }], ['key/use', { pressed: true }], ['key/use', { pressed: false }], ['key/up', { pressed: false }]] },
+    { act: 'key/sneak', params: { pressed: false }, expect: { cond: 'code/test.has-item', read: ['inventory'], params: { item: 'oak_log', count: 2 } } },
+    { steps: '只等', do: [['wait', 0]] }
+  ] } })
+  await runUntil(executor, () => executor.task.state === 'done')
+
+  const exitOf = (id) => events.find((e) => e.event === 'node' && e.phase === 'exit' && e.id === id)
+  const observed = (id) => events.some((e) => e.event === 'observe' && e.id === id)
+  for (const id of ['n1.1', 'n1.2']) {
+    assert.equal(observed(id), false, `${id}：移动按键 / 视角不观察`)
+    assert.equal(executor.task.snapshots.get(`before@${id}`), null)
+    assert.equal(exitOf(id).calls.observe ?? 0, 0)
+    assert.equal(exitOf(id).calls.settle ?? 0, 0)
+  }
+  assert.equal(exitOf('n1.1').calls.actions, 4)
+  assert.equal(observed('n1.3'), true, '混进 key/use 照旧观察')
+  assert.equal(exitOf('n1.3').calls.observe, 6)
+  assert.equal(observed('n1.4'), false)
+  assert.equal(exitOf('n1.4').status, 'SUCCESS', 'expect 要的 inventory 照样读，条件成立')
+  assert.equal(exitOf('n1.4').calls.reads, 1)
+  assert.equal(observed('n1.5'), true, '没按移动键时，只有 wait 的节点照旧观察（等熔炉之类要看差异）')
+})
+
+test('可观测性：按着移动键时只有 wait 的节点不观察（边走边等）；松开后照旧；配置设 null 恢复', async () => {
+  const tree = { seq: 's', do: [
+    { steps: '起跑', do: [['key/up', { pressed: true }], ['key/sprint', { pressed: true }]] },
+    { steps: '跑一段', do: [['wait', 0]] },
+    { steps: '停下', do: [['key/up', { pressed: false }], ['key/sprint', { pressed: false }]] },
+    { steps: '站着等', do: [['wait', 0]] }
+  ] }
+  const run = async (config) => {
+    const { executor, events, game } = makeRuntime({ mod: new FakeMod(), config })
+    executor.startTask({ tree })
+    await runUntil(executor, () => executor.task.state === 'done')
+    return { observed: (id) => events.some((e) => e.event === 'observe' && e.id === id), events, game }
+  }
+  const { observed, events, game } = await run({ observe: { enabled: true } })
+  assert.equal(observed('n1.2'), false, '按着前进 + 疾跑时的 wait 不观察')
+  const exit = events.find((e) => e.event === 'node' && e.phase === 'exit' && e.id === 'n1.2')
+  assert.equal(exit.calls?.observe ?? 0, 0)
+  assert.equal(exit.calls?.settle ?? 0, 0)
+  assert.equal(observed('n1.4'), true, '松开以后的 wait 照旧观察')
+  assert.equal(game.movementKeysHeld(), false)
+
+  const { observe } = normalizeConfig({ logger: null, observe: { byCommand: { wait: null } } })
+  const restored = await run({ observe: { ...observe, enabled: true } })
+  assert.equal(restored.observed('n1.2'), true, 'wait 设成 null：边走边等也观察')
+})
+
+test('按住的移动键：经 env 的按下 / 松开记账，key/use 不算，releaseKeys 清掉', async () => {
+  const game = new GameState({ mod: new FakeMod() })
+  const env = game.env()
+  await env.must('key/use', { pressed: true })
+  assert.equal(game.movementKeysHeld(), false, 'key/use 不是移动键')
+  await env.call('key/up', { pressed: true })
+  await env.must('key/sneak', { pressed: true })
+  assert.equal(game.movementKeysHeld(), true)
+  await env.must('key/up', { pressed: false })
+  assert.equal(game.movementKeysHeld(), true, 'key/sneak 还按着')
+  await game.releaseKeys()
+  assert.equal(game.movementKeysHeld(), false)
+})
+
+test('可观测性：插件配置里把某个移动命令设成 null，只恢复它的缺省观察（Q21）', async () => {
+  const { observe } = normalizeConfig({ logger: null, observe: { byCommand: { 'key/up': null } } })
+  assert.equal(observe.byCommand['key/up'], null)
+  assert.deepEqual(observe.byCommand['key/sprint'], [])
+  assert.deepEqual(observe.byCommand['container/slot'], ['container'])
+  const { executor, events } = makeRuntime({ config: { observe: { ...observe, enabled: true } } })
+  executor.startTask({ tree: { seq: 's', do: [{ act: 'key/up', params: { pressed: true } }, { act: 'key/sprint', params: { pressed: true } }] } })
+  await runUntil(executor, () => executor.task.state === 'done')
+  assert.equal(events.some((e) => e.event === 'observe' && e.id === 'n1.1'), true, 'key/up 恢复观察')
+  assert.equal(events.some((e) => e.event === 'observe' && e.id === 'n1.2'), false, 'key/sprint 仍不观察')
+})
+
+test('wait 引用黑板值：轮到这一步才取值；按下、等待、松开连着发、不观察；退出事件记下实际等了多少（陆地寻路方案 Q23）', async () => {
+  const mod = new FakeMod()
+  const { executor, events } = makeRuntime({ mod, config: { observe: { enabled: true } } })
+  const order = []
+  const call = mod.call.bind(mod)
+  mod.call = async (method, params) => { if (method === 'key/up') order.push([method, params?.pressed, Date.now()]); return call(method, params) }
+  executor.startTask({ tree: { seq: 's', do: [
+    { act: 'key/sneak', params: { pressed: false } },
+    { steps: '跑一段', do: [['key/up', { pressed: true }], ['wait', '$leg.ms'], ['key/up', { pressed: false }], ['wait', 5]] }
+  ] }, blackboard: { leg: { ms: 60 } } })
+  await runUntil(executor, () => executor.task.state === 'done')
+  const exit = events.find((e) => e.event === 'node' && e.phase === 'exit' && e.id === 'n1.2')
+  assert.equal(exit.status, 'SUCCESS')
+  assert.deepEqual(exit.waits, [{ step: 1, ref: '$leg.ms', ms: 60 }], '只记引用的 wait')
+  assert.equal(events.some((e) => e.event === 'observe' && e.id === 'n1.2'), false, '移动按键 + wait 不观察（Q21）')
+  assert.deepEqual(order.map(([m, p]) => [m, p]), [['key/up', true], ['key/up', false]])
+  assert.ok(order[1][2] - order[0][2] >= 55, `按下到松开至少等了约 60 ms（实际 ${order[1][2] - order[0][2]} ms）`)
+})
+
+test('wait 引用黑板值：取到负数、超上限、字符串，或键不存在，这一步失败并写明引用和取到的值（Q23）', async () => {
+  for (const [value, pattern] of [[-40, /step 0 \(wait\): \$leg\.ms = -40，不是 0–2147483647 的毫秒数/], [2147483648, /= 2147483648，不是/], ['60', /= "60"，不是/]]) {
+    const { executor, events } = makeRuntime()
+    executor.startTask({ tree: { seq: 's', do: [{ steps: '等', do: [['wait', '$leg.ms']] }] }, blackboard: { 'leg.ms': value } })
+    await runUntil(executor, () => executor.task.state !== 'running')
+    const failed = events.find((e) => e.event === 'node' && e.phase === 'exit' && e.id === 'n1.1' && e.status === 'FAILURE')
+    assert.match(failed.error, pattern, String(value))
+  }
+  const { executor, events } = makeRuntime()
+  executor.startTask({ tree: { seq: 's', do: [{ steps: '等', do: [['wait', '$leg.ms']] }] }, blackboard: { leg: { other: 1 } } })
+  await runUntil(executor, () => executor.task.state !== 'running')
+  assert.match(events.find((e) => e.event === 'node' && e.phase === 'exit' && e.id === 'n1.1').error, /step 0 \(wait\): blackboard key "leg" has no field "ms"/)
+})
+
+test('wait 引用黑板值：上限 2147483647 ms 的等待也能立即中止（Q23，F26）', async () => {
+  const { executor, events } = makeRuntime()
+  executor.startTask({ tree: { seq: 's', do: [{ steps: '长等', do: [['wait', '$long']] }] }, blackboard: { long: 2147483647 } })
+  await runUntil(executor, () => events.some((e) => e.event === 'node' && e.phase === 'enter' && e.id === 'n1.1'))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(executor.task.state, 'running', '还在等')
+  const started = Date.now()
+  executor.abortTask('测试中止')
+  await runUntil(executor, () => executor.task.state !== 'running', { maxTicks: 200 })
+  assert.deepEqual([executor.task.state, executor.task.result], ['failed', '测试中止'], '中止 = 以失败结束，原因写在 result')
+  assert.ok(Date.now() - started < 2000)
 })
 
 // ── 端到端：agent 自己写的配方解析 + 点击计划 ───────────────────────────────

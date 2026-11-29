@@ -4,6 +4,7 @@ import { STATE_SOURCES } from '../bt/validator.js'
 import { SOURCE_METHODS } from '../game/state.js'
 import { vocabText } from '../game/vocab.js'
 import { structureOf } from '../llm/structure.js'
+import { diffSpecs, diffLines } from '../bt/diff.js'
 
 /**
  * 查知识（集成方案 §5.1）：command_docs（命令注册表）、data_shapes（树能读的数据长什么样）、
@@ -116,6 +117,39 @@ export function knowledgeTools({ registry, library, stats = null, history = null
   ]
   const defaults = sourceNames.filter((s) => !s.startsWith('nbt.'))
 
+  /** 候选一栏（D2）：引用、改了什么、判断、使用 */
+  function candidateInfo(key, hash, entry) {
+    const record = versions?.get(key, hash) ?? null
+    const kind = entry.signature.returns === 'bool' ? 'condition' : 'compute'
+    return {
+      ref: `${key}@${hash}`, use: `${key}@candidate`,
+      change: record?.change ?? '（没有记录）',
+      ...(record?.candidate?.revises ? { revises: `@${record.candidate.revises}` } : {}),
+      ...(record?.claims?.length ? { claims: record.claims.map((c) => ({ better: c.better === 'new' ? '候选' : '当前版', when: c.when, basis: c.basis, status: c.status })) } : {}),
+      usage: versionUsage(`${key}@${hash}`, kind)
+    }
+  }
+
+  /** against（D2）：from = against 那一版，to = ref 这一版 */
+  function againstDiff(key, info, ref, entry, against) {
+    if (!info) throw new Error(`${key} is not a library entry; against only compares versions of one library capsule`)
+    let other
+    if (against === 'candidate') {
+      if (!info.candidate) throw new Error(`${key} has no candidate`)
+      other = `${key}@${info.candidate}`
+    } else if (against === 'current') other = `${key}@${info.hash}`
+    else if (typeof against === 'string' && /^@[0-9a-f]{4,64}$/.test(against)) other = `${key}${against}`
+    else throw new Error('against must be "candidate", "current" or "@<hash>"')
+    const otherEntry = library.get(other)
+    if (other === ref) return { from: other, to: ref, same: true }
+    if (key.startsWith('trees/')) return { from: other, to: ref, ...diffSpecs(otherEntry.body, entry.body) }
+    return {
+      from: other, to: ref,
+      signatureChanged: JSON.stringify(otherEntry.signature) !== JSON.stringify(entry.signature),
+      lines: diffLines(otherEntry.body, entry.body)
+    }
+  }
+
   function chainFields(key, latestHash, entry) {
     if (library.versionHashes(key).length < 2 && !versions?.get(key, latestHash)) return {}
     const kind = entry.signature.returns === 'bool' ? 'condition' : 'compute'
@@ -203,7 +237,8 @@ export function knowledgeTools({ registry, library, stats = null, history = null
         '给 query = 按空白拆成几个词，名字或说明里含任一词就返回；名字里命中的排在前面，含的词越多越靠前；不给 = 全部。',
         '只返回每条的名字（不带 @hash = 最新版）与种类；说明、契约（输入 / 输出）、正文、使用统计、已知问题、版本链都用 capsule_get 按名字取。名字写的是"领域.做什么"，先按名字挑出候选，再 capsule_get 看清楚再用。',
         `分页：一页 limit 条（默认 ${CAPSULE_SEARCH_LIMIT}，最多 ${CAPSULE_SEARCH_MAX}），total = 命中总数，后面的用 offset 接着取（结果里的 next 就是下一页的 offset）。`,
-        '已下架的条目默认不返回；includeRetired = true 时一起返回，带 retired（取代者的名字；没有取代者就是 true）。'
+        '已下架的条目默认不返回；includeRetired = true 时一起返回，带 retired（取代者的名字；没有取代者就是 true）。',
+        '有候选版本的条目带 candidate: true（复盘存下、还没转正的同名新版本；树里写 "名字@candidate" 用它，和当前版的区别用 capsule_get 的 against 查）。'
       ].join('\n'),
       parameters: {
         query: { type: 'string', description: '一个或几个词（空白分隔），不区分大小写' },
@@ -231,7 +266,8 @@ export function knowledgeTools({ registry, library, stats = null, history = null
         const items = rows.slice(from, from + max).map(({ row }) => ({
           ref: keyOf(row.ref), kind: row.kind,
           ...(row.draft ? { draft: true } : {}),
-          ...(row.retired ? { retired: row.retired.supersededBy ?? true } : {})
+          ...(row.retired ? { retired: row.retired.supersededBy ?? true } : {}),
+          ...(row.candidate ? { candidate: true } : {})
         }))
         const next = from + items.length
         return { total: rows.length, offset: from, items, ...(next < rows.length ? { next } : {}) }
@@ -241,13 +277,15 @@ export function knowledgeTools({ registry, library, stats = null, history = null
       name: 'capsule_get',
       description: [
         '取一个胶囊条目的说明（做什么、什么前提下用）、完整契约（signature：inputs / outputs / returns）、正文（代码或子树）与使用统计（这个版本、同名所有版本、最近的错误样本、转正前作为草稿时的数字、从任务树的节点存下的子树保存前那个原节点的执行数字、在几种参数组合上成功过与没成功过的组合）。ref 可以省略 @hash，取最新版。同名有多个版本时带 versionChain：从最新版沿替换关系往前最多 5 版，每版写改了什么、替换时记下的判断（哪一版在什么情况下更好、实测 / 推测、核对状态）、这一版的使用（"未执行" / "已归档"）与已知问题数；不在链上的旧版本列在 otherVersions；versions = 同名版本数（≥2 才有），untested = 这一版还没在任务里执行过，olderBetterWhen = 替换时记下的"旧版在什么情况下更好"（最多 2 条；要用旧版就写带 @hash 的引用）。',
-        '正文按行号列在最后（子树按 JSON 分行）；放不下时只列前面能放下的行，并写明共几行——后面的用 start（从第几行起）/ lines（读几行）接着读，这时只返回那一段正文。只要契约与统计、不要正文：withBody: false。'
+        '正文按行号列在最后（子树按 JSON 分行）；放不下时只列前面能放下的行，并写明共几行——后面的用 start（从第几行起）/ lines（读几行）接着读，这时只返回那一段正文。只要契约与统计、不要正文：withBody: false。',
+        '候选版本：有候选的条目带 candidate（候选的引用、改了什么、判断、使用）；ref 写 "名字@candidate" 取候选本身（带 isCandidate、current）。against = "candidate" / "current" / "@hash" 时附上 diff：from = against 那一版，to = ref 这一版；子树按节点给 added / removed / changed，代码按行给增删（op、行号、内容）和 signatureChanged。'
       ].join('\n'),
       parameters: {
         ref: { type: 'string', required: true, description: '如 "code/core.json.query"、"trees/x@1a2b3c4d"、"task/plan-grid"' },
         start: { type: 'integer', description: '只读正文：从第几行起（1 起算）。给了 start 或 lines 就只返回这一段正文' },
         lines: { type: 'integer', description: `只读正文：读几行（默认 ${BODY_PAGE_LINES}，最多 ${BODY_MAX_LINES}）` },
-        withBody: { type: 'boolean', description: 'false = 不带正文，只要契约、统计与版本链' }
+        withBody: { type: 'boolean', description: 'false = 不带正文，只要契约、统计与版本链' },
+        against: { type: 'string', description: '和哪一版比："candidate"（候选）、"current"（当前版）或 "@hash"；给了就在结果里附上差异' }
       },
       output: { schema: JSON_OUTPUT, render: (args, value) => textBlocks(renderCapsule(args, value, maxOutputChars)) },
       isConcurrencySafe: () => true,
@@ -259,8 +297,16 @@ export function knowledgeTools({ registry, library, stats = null, history = null
         const host = Boolean(library.host(ref))
         const key = ref.slice(0, ref.lastIndexOf('@'))
         const info = library.readManifest()[key]
+        // 候选版本实测设计方案 D2：候选一栏、和另一版的差异
+        const candidateHash = info?.candidate ?? null
+        const candidateFields = !candidateHash ? {} : entry.hash === candidateHash
+          ? { isCandidate: true, current: `${key}@${info.hash}` }
+          : { candidate: candidateInfo(key, candidateHash, entry) }
+        const diff = args.against !== undefined ? againstDiff(key, info, ref, entry, args.against) : null
         return {
           ref,
+          ...candidateFields,
+          ...(diff ? { diff } : {}),
           description: entry.description ?? '',
           signature: entry.signature,
           ...(entry.preconditions?.length ? { preconditions: entry.preconditions } : {}),

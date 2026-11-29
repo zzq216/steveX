@@ -1,5 +1,6 @@
 import { SUCCESS, FAILURE, RUNNING, NEEDS_EXPANSION, isTerminal } from './status.js'
 import { resolveParams, applyWrites } from './blackboard.js'
+import { WAIT_MAX_MS, isWaitMs, isWaitRef } from './validator.js'
 import { diffState, summarizeDiff } from './observe.js'
 
 /**
@@ -334,7 +335,8 @@ export class Repeat extends Node {
     } else if (this.iteration >= this.n) {
       return SUCCESS
     }
-    // 每轮之间让出一个 tick：循环体瞬时成功时也不会在一个 tick 里空转
+    // 每轮之间让出：循环体瞬时成功时也不会在一个 tick 里空转。执行器即时推进（E2）时只让出一次事件循环，不等心跳
+    ctx.wake?.()
     return RUNNING
   }
 
@@ -610,11 +612,18 @@ class AsyncLeaf extends Node {
     this.lastStatus = null
   }
 
+  /** 记下这次推进的唤醒函数（执行器即时推进 E1），pump 发出的调用完成时用 */
+  tick(ctx) {
+    this.wake = ctx?.wake ?? null
+    return super.tick(ctx)
+  }
+
   /** @param {(signal: AbortSignal) => Promise<any>} start */
   pump(start, onResult) {
     if (!this.op) {
       const controller = new AbortController()
       const op = { controller, settled: false, ok: false, value: undefined, error: null, promise: null }
+      const wake = this.wake
       this.op = op
       op.promise = Promise.resolve()
         .then(() => start(controller.signal))
@@ -622,6 +631,8 @@ class AsyncLeaf extends Node {
           (value) => { op.settled = true; op.ok = true; op.value = value },
           (error) => { op.settled = true; op.ok = false; op.error = error }
         )
+        // 完成就唤醒执行器（E1）；被中止作废的（this.op 已换掉）不用
+        .then(() => { if (this.op === op) wake?.() })
       return RUNNING
     }
     if (!this.op.settled) return RUNNING
@@ -808,16 +819,26 @@ export class Steps extends WorldLeaf {
 
   commandNames() { return this.spec.do.map(([cmd]) => cmd).filter((cmd) => cmd !== 'wait') }
 
+  /** 只有 wait、执行时按着移动键 = 边走边等：按 observe.byCommand.wait（缺省不观察）；没按移动键的照旧 */
+  observeSources(ctx) {
+    const onlyWaits = this.spec.do.length > 0 && this.spec.do.every(([cmd]) => cmd === 'wait')
+    const sources = ctx.observe?.byCommand?.wait
+    if (onlyWaits && Array.isArray(sources) && ctx.game?.movementKeysHeld?.()) return sources
+    return super.observeSources(ctx)
+  }
+
   onTick(ctx) {
     return this.pump(
       (signal) => this.observed(ctx, signal, async () => {
         const env = this.game(ctx).env(signal)
+        // 引用黑板值的 wait 实际等了多少（陆地寻路方案 Q23），退出事件里带上
+        this.waits = []
         for (let i = 0; i < this.spec.do.length; i++) {
           if (signal.aborted) throw new Error('aborted')
           this.stepIndex = i
           const [cmd, params] = this.spec.do[i]
           try {
-            if (cmd === 'wait') await env.sleep(Number(params))
+            if (cmd === 'wait') await env.sleep(this.waitMs(i, params, ctx))
             else await this.commands[i].run(resolveParams(params ?? {}, ctx.blackboard), env)
           } catch (error) {
             throw new Error(`step ${i} (${cmd}): ${error.message}`)
@@ -828,9 +849,19 @@ export class Steps extends WorldLeaf {
     )
   }
 
+  /** wait 的毫秒数：字面量原样；"$键" 轮到这一步时取黑板值，必须是 0–WAIT_MAX_MS 的有限数字（Q23） */
+  waitMs(i, params, ctx) {
+    if (!isWaitRef(params)) return Number(params)
+    const ms = resolveParams(params, ctx.blackboard)
+    if (!isWaitMs(ms)) throw new Error(`${params} = ${JSON.stringify(ms)}，不是 0–${WAIT_MAX_MS} 的毫秒数`)
+    this.waits.push({ step: i, ref: params, ms })
+    return ms
+  }
+
   onReset() {
     super.onReset()
     this.stepIndex = 0
+    this.waits = null
   }
 }
 

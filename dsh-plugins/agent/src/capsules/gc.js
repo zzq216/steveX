@@ -27,6 +27,8 @@ export function planGc({ dir, runtimeDir = null, fastTreeDir = null, stats = nul
 
   const manifest = readJson(path.join(dir, 'manifest.json')) ?? {}
   for (const [key, info] of Object.entries(manifest)) mark(`${key}@${info.hash}`, info.retired ? 'current (retired)' : 'current')
+  // 候选（候选版本实测设计方案 D1）：还在测，不收
+  for (const [key, info] of Object.entries(manifest)) if (info.candidate) mark(`${key}@${info.candidate}`, 'candidate')
   for (const { ref, file } of entries) if (readJson(file)?.locked) mark(ref, 'locked')
 
   for (const { ref, file } of entries) {

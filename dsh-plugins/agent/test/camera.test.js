@@ -26,11 +26,11 @@ test('camera mode: every camera call made through the command environment carrie
       ['key/use', { pressed: true }]
     ])
   }
-  // 不给配置时按缺省（平滑，360 度/秒）
+  // 不给配置时按缺省（平滑，1800 度/秒：180° 用 0.1 秒）
   const { calls, mod } = recordingMod()
   await new GameState({ mod }).env().must('camera/turn', { dx: 1 })
   assert.deepEqual(calls[0][1], { dx: 1, ...DEFAULT_CAMERA })
-  assert.deepEqual(DEFAULT_CAMERA, { instant: false, speed: 360 })
+  assert.deepEqual(DEFAULT_CAMERA, { instant: false, speed: 1800 })
 })
 
 test('camera mode: the agent cannot set instant / speed — the call is rejected before reaching the mod, and the raw command schema does not offer them', async () => {
@@ -55,8 +55,8 @@ test('camera mode: the agent cannot set instant / speed — the call is rejected
 })
 
 test('camera mode: config defaults and checks', () => {
-  assert.deepEqual(normalizeConfig({}).camera, { instant: false, speed: 360 })
-  assert.deepEqual(normalizeConfig({ camera: { instant: true } }).camera, { instant: true, speed: 360 })
+  assert.deepEqual(normalizeConfig({}).camera, { instant: false, speed: 1800 })
+  assert.deepEqual(normalizeConfig({ camera: { instant: true } }).camera, { instant: true, speed: 1800 })
   assert.throws(() => normalizeConfig({ camera: { instant: 'yes' } }), /camera\.instant must be true or false/)
   for (const speed of [0, 29, 3601, '360']) assert.throws(() => normalizeConfig({ camera: { speed } }), /camera\.speed must be a number within 30-3600/, String(speed))
 })

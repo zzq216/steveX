@@ -81,6 +81,20 @@ test('校验：ForEach 的 list 必须是 $引用，as 会成为后续读引用�
   assert.match(text, /ForEach.as must be a blackboard key name/)
 })
 
+test('校验：wait 收 0–2147483647 的毫秒数或 "$键"；引用照样查来源；快树不收引用（陆地寻路方案 Q23）', () => {
+  const ok = compileTree({ seq: 's', do: [{ steps: '等', do: [['wait', 0], ['wait', 2147483647], ['wait', 12.5], ['wait', '$leg.ms']] }] })
+  assert.deepEqual(validateTree(ok, { registry, initialKeys: ['leg'] }).errors, [])
+  assert.match(validateTree(ok, { registry }).errors.join('\n'),/reads "\$leg\.ms" but nothing writes/, '引用的键要有来源')
+  for (const bad of [-1, 2147483648, Infinity, '5', '$', null, { ms: 5 }]) {
+    const spec = compileTree({ seq: 's', do: [{ steps: '等', do: [['wait', bad]] }] })
+    assert.match(validateTree(spec, { registry }).errors.join('\n'),/\[n1\.1\] do\[0\]: wait needs a millisecond number \(0–2147483647\) or a "\$" reference/, String(bad))
+  }
+  const fast = compileTree({ match: 'm', arms: [
+    { when: { cond: 'f3/has-target', params: {} }, then: { steps: '躲', do: [['key/up', { pressed: true }], ['wait', '$ms'], ['key/up', { pressed: false }]] } }
+  ] }, { kind: 'fast', rootId: 'f' })
+  assert.match(validateTree(fast, { registry, kind: 'fast' }).errors.join('\n'),/快树不读写黑板（参数里有 \$ms）/)
+})
+
 test('校验：快树规则——根是 Match；不能有 PendingExpansion / Compute / ForEach / 黑板', () => {
   const spec = compileTree({ match: 'm', arms: [
     { when: { cond: 'blackboard/has', params: { key: 'x' } }, then: { seq: 's', do: [{ expand: '想想办法' }, { forEach: '$l', as: 'i', do: { act: 'key/drop' } }] } }

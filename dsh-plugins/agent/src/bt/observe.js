@@ -13,7 +13,22 @@ export const DEFAULT_OBSERVE_SOURCES = Object.freeze(['inventory', 'container', 
  * 按命令缩小观察来源（2026-11-13）：叶子里的命令都在表里时只读表里的来源。
  * container/slot 只在界面开着时点，界面的 slots 已含玩家背包格——再读 inventory / f3 是重复读（摆料每击原来 6 次观察读取）。
  */
-export const DEFAULT_OBSERVE_BY_COMMAND = Object.freeze({ 'container/slot': Object.freeze(['container']) })
+/**
+ * 移动按键与视角（陆地寻路方案第五稿 Q21）：配空 = 不观察。按键前后的背包 / 容器快照对移动没有用，
+ * 观察和等稳定却让每个按键节点多出 100 多毫秒，疾跑时多跑近 1 格（F21）。陆地训练场里由逐 tick 移动记录代替（Q22）。
+ * key/attack、key/use 不在内：它们会改背包和世界。配置里把某一项设成 null 就恢复成缺省观察。
+ */
+const MOTION_COMMANDS = ['key/up', 'key/down', 'key/left', 'key/right', 'key/jump', 'key/sprint', 'key/sneak', 'camera/turn', 'camera/look-at']
+
+/**
+ * `wait`：只对"只有 wait、且执行时按着移动键"的节点生效（2026-11-29）——那是边走边等，和移动按键一样不观察，
+ * 观察和等稳定会让每段疾跑多跑近 1 格。没按移动键时（等熔炉之类）照旧按缺省观察，差异有用。设成 null 恢复缺省。
+ */
+export const DEFAULT_OBSERVE_BY_COMMAND = Object.freeze({
+  'container/slot': Object.freeze(['container']),
+  wait: Object.freeze([]),
+  ...Object.fromEntries(MOTION_COMMANDS.map((cmd) => [cmd, Object.freeze([])]))
+})
 
 /** @returns {object|null} 没有任何变化时返回 null */
 export function diffState(before, after) {

@@ -49,7 +49,7 @@ export class Executor extends EventEmitter {
     this.capsules = capsules
     this.eventLog = eventLog
     this.config = {
-      tickMs: 50, maxExpansionNodes: 100, maxInvalidAttempts: 3, maxValueBytes: 262144, snapshotKeep: 20, reactiveEveryMs: 1000, respawnTimeoutMs: 10000, respawnPollMs: 200,
+      tickMs: 50, wakeOnSettle: true, wakeMaxPerBeat: 50, maxExpansionNodes: 100, maxInvalidAttempts: 3, maxValueBytes: 262144, snapshotKeep: 20, reactiveEveryMs: 1000, respawnTimeoutMs: 10000, respawnPollMs: 200,
       fastMaxEpisodeMs: 30000,
       ...config,
       observe: { enabled: true, sources: DEFAULT_OBSERVE_SOURCES, byCommand: DEFAULT_OBSERVE_BY_COMMAND, ...(config.observe ?? {}) }
@@ -61,6 +61,11 @@ export class Executor extends EventEmitter {
     this.episode = null    // 快树情节 { arm, name, phase, startedAt, before, interrupted }
     this.timer = null
     this.ticking = false
+    // 即时推进（《执行器即时推进设计方案》E1–E3）：wakeScheduled = 已排了一次 setImmediate；wakeAgain = tick 进行中又有人要唤醒；
+    // wakes = 这次心跳以来唤醒了几次（心跳 tick 清零，到 wakeMaxPerBeat 就等心跳）
+    this.wakeScheduled = false
+    this.wakeAgain = false
+    this.wakes = 0
     this.taskSeq = 0
     this.requestSeq = 0
     this.pendingAborts = []
@@ -72,13 +77,14 @@ export class Executor extends EventEmitter {
 
   start() {
     if (this.timer) return
-    this.timer = setInterval(() => this.tick(), this.config.tickMs)
+    this.timer = setInterval(() => this.beat(), this.config.tickMs)
     this.game.startPolling?.()
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    this.wakeAgain = false
     this.game.stopPolling?.()
   }
 
@@ -179,9 +185,36 @@ export class Executor extends EventEmitter {
 
   // ── tick ─────────────────────────────────────────────────────────────────
 
+  /** 心跳：清零唤醒计数，推进一次 */
+  beat() {
+    this.wakes = 0
+    this.tick()
+  }
+
+  /**
+   * 唤醒（E1–E3）：异步叶子完成、Repeat 一轮结束时调用，在下一次事件循环里推进一次，不等心跳。
+   * 只在 start() 之后生效（测试里手动 tick 的时序不变）；同一时间只排一次；tick 进行中就等它结束再排；
+   * 两次心跳之间最多 wakeMaxPerBeat 次，超了等心跳。
+   */
+  wake() {
+    if (!this.timer || !this.config.wakeOnSettle) return
+    if (this.ticking) {
+      this.wakeAgain = true
+      return
+    }
+    if (this.wakeScheduled || this.wakes >= this.config.wakeMaxPerBeat) return
+    this.wakeScheduled = true
+    this.wakes++
+    setImmediate(() => {
+      this.wakeScheduled = false
+      if (this.timer) this.tick()
+    })
+  }
+
   tick() {
     if (this.ticking) return
     this.ticking = true
+    this.wakeAgain = false
     try {
       if (this.dying || this.checkDeath()) return
       if (this.nextFast && !this.episode) this.installFast(this.nextFast)
@@ -195,6 +228,10 @@ export class Executor extends EventEmitter {
       this.ticking = false
       // 快树事件流在每个 tick 末尾看一眼轮询到的 player（P3 §3）
       this.emit('tick')
+      if (this.wakeAgain) {
+        this.wakeAgain = false
+        this.wake()
+      }
     }
   }
 
@@ -462,6 +499,7 @@ export class Executor extends EventEmitter {
         this.log(task.taskId, { event: 'observe', id: node.id, diff })
       } : undefined,
       now: this.now,
+      wake: () => this.wake(),
       // 任务树 reactive 序列缺省的复查间隔；快树没有（每 tick 重跑，读缓存）
       reactiveEveryMs: task ? this.config.reactiveEveryMs : undefined,
       trackAbort: (promise) => this.pendingAborts.push(promise),
@@ -477,7 +515,9 @@ export class Executor extends EventEmitter {
           args: phase === 'exit' && typeof node.spec.ref === 'string' ? node.callArgs ?? undefined : undefined,
           // 叶子本次发出的 mod 调用（任务历史方案 H1）：成本画像据此按节点 / 胶囊汇总
           // calls.observe / calls.settle 是执行器的观察与等稳定读取，成本画像不算进 agent 的 mod 调用（2026-11-13）
-          calls: phase === 'exit' && node.calls && (node.calls.actions || node.calls.reads || node.calls.settle || node.calls.observe) ? { ...node.calls } : undefined
+          calls: phase === 'exit' && node.calls && (node.calls.actions || node.calls.reads || node.calls.settle || node.calls.observe) ? { ...node.calls } : undefined,
+          // 引用黑板值的 wait 这次实际等了多少（陆地寻路方案 Q23）
+          waits: phase === 'exit' && node.waits?.length ? node.waits.map((w) => ({ ...w })) : undefined
         })
       } : undefined
     }

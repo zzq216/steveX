@@ -22,7 +22,8 @@
 		"BrewingStandAccessor",
 		"BrewingBrewMixin",
 		"AbstractArrowHitMixin",
-		"FishingHookHitMixin"
+		"FishingHookHitMixin",
+		"ServerMoveJudgeMixin"
 	],
 	"client": [
 		"LevelRendererMixin",

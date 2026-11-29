@@ -73,14 +73,27 @@ export class CapsuleVersions {
    * 记下一次替换：key = "folder/name"，hash = 新版，parent = 被替换的旧版。同一哈希再记一次会覆盖说明、保留已有判断的核对。
    * repin（换引用方案 R3）：只换了引用的新版 [{ ref, from: [旧哈希], to }]，说明由系统生成、没有判断
    */
-  record(key, hash, { parent, by = null, note, repin = null }) {
+  record(key, hash, { parent, by = null, note, repin = null, candidate = null }) {
     const versions = (this.data.entries[key] ??= {})
     versions[hash] = {
       parent, at: new Date(this.now()).toISOString(), ...(by ? { by } : {}),
       change: note.change, ...(note.none ? { none: note.none } : {}),
       ...(repin?.length ? { repin } : {}),
+      // 候选（候选版本实测设计方案 D1）：{ revises? }——存成候选、当前版没换；revises = 修订自哪个旧候选
+      ...(candidate ? { candidate } : {}),
       claims: note.claims.map((c) => ({ ...c, status: 'open' }))
     }
+    this.save()
+    return versions[hash]
+  }
+
+  /**
+   * 给一个版本的记录补字段（候选的结局：promoted / discarded / revised，D1、D4）。没有记录就新建一条只带这些字段的。
+   * @returns {object} 记录
+   */
+  mark(key, hash, fields) {
+    const versions = (this.data.entries[key] ??= {})
+    versions[hash] = { ...(versions[hash] ?? {}), ...fields }
     this.save()
     return versions[hash]
   }

@@ -1,5 +1,10 @@
 import { walkSpec, specChildren } from './build.js'
 import { collectRefs, refKnown } from './blackboard.js'
+
+/** wait 的上限：Node 定时器能用的最大毫秒数（再大溢出成 1 ms，陆地寻路方案 F26） */
+export const WAIT_MAX_MS = 2147483647
+export const isWaitMs = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= WAIT_MAX_MS
+export const isWaitRef = (v) => typeof v === 'string' && v.startsWith('$') && v.length > 1
 import { parseRef } from '../capsules/library.js'
 import { checkCallParams } from '../capsules/signature.js'
 
@@ -164,7 +169,9 @@ export function validateTree(spec, { registry, library = null, kind = 'task', in
           }
           const [cmd, params] = step
           if (cmd === 'wait') {
-            if (!(typeof params === 'number' && params >= 0)) err(node, `do[${i}]: wait needs a millisecond number`)
+            // 陆地寻路方案 Q23：毫秒数或 "$键"（执行时取黑板值，范围在 Steps 里再查）；引用和别的参数一样登记、查来源（快树不读黑板，照旧报错）
+            if (isWaitRef(params)) collect(node, params)
+            else if (!isWaitMs(params)) err(node, `do[${i}]: wait needs a millisecond number (0–${WAIT_MAX_MS}) or a "$" reference`)
             return
           }
           const command = registry.get(cmd)
