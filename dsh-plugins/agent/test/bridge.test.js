@@ -215,8 +215,11 @@ test('提示词：所有模板的变量都填得上', () => {
 })
 
 test('I13：产出树的回合不准入读状态 / 查数据的工具；展开请求里小值给值、大块只给形状（2026-11-13）；bt_view 只给形状', async () => {
-  for (const tools of Object.values(REQUEST_TOOLS)) {
-    for (const name of ['mod_query', 'nbt_query', 'json_query']) assert.equal(tools.includes(name), false, name)
+  // 产出树的回合（规划 / 展开 / 修复）三个都不给；不产出树的复盘 / 整理回合给 nbt_query、json_query（只读），mod_query 不给（2026-12-01）
+  for (const [type, tools] of Object.entries(REQUEST_TOOLS)) {
+    const review = type === 'reflect' || type === 'curate'
+    assert.equal(tools.includes('mod_query'), false, `${type} mod_query`)
+    for (const name of ['nbt_query', 'json_query']) assert.equal(tools.includes(name), review, `${type} ${name}`)
   }
   const { bridge, executor, delivered } = setup()
   const plan = bridge.startPlanning({ sessionId: 's1', instruction: '搬原木' })

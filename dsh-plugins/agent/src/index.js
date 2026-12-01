@@ -47,10 +47,9 @@ const IN_TREE = {
 /**
  * 复盘回合里被拒的查询工具 → 复盘能看到同样内容的地方（2026-11-09）。IN_TREE 的"写进树里"对复盘没用：复盘不交树。
  * 任务已经结束，树读过的数据在黑板和快照里，bt_inspect 能看到值。
+ * nbt_query / json_query 2026-12-01 起复盘 / 整理回合直接可用（bridge.js 的 REVIEW_DATA_TOOLS），这里只剩 mod_query。
  */
 const IN_REVIEW = {
-  json_query: ' In a review, the data that the tree of this task read is already on the blackboard with its values (e.g. the recipes its code/core.json.query wrote): bt_inspect { what: "blackboard", keys: ["<key>"] }; if it was written inside a use subtree, add id: "<use node id>" — the directory in the review request lists the blackboard keys and the subtree blackboards. To learn the record format only, call data_shapes with sources ["json.<source>"].',
-  nbt_query: ' In a review, look at what the tree read: bt_inspect { what: "blackboard", keys: [...] } for its query results, or the snapshots (bt_inspect what: "snapshot").',
   mod_query: ' In a review the task has ended and the live state has moved on; look at the state the task saw: bt_inspect { what: "snapshot", name: "before@<node>" / "after@<node>" } (names are in the review directory) or the blackboard.'
 }
 

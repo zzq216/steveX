@@ -50,7 +50,8 @@ export const SOURCE_KIND = 'stevex-bt'
 
 /**
  * 产出树的请求共用的工具：只有接口知识（I13，§5.1.2；fact_search / mc_source_* 在 P5）。
- * 读状态 / 查记忆 / 查数据（mod_query / nbt_query / json_query）只在普通问答回合可用——树要用到的数据由树自己读。
+ * 读状态 / 查记忆 / 查数据（mod_query / nbt_query / json_query）在产出树的回合都不给——树要用到的数据由树自己读。
+ * 不产出树的复盘 / 整理回合给 nbt_query、json_query（REVIEW_DATA_TOOLS，2026-12-01）；mod_query 只在普通问答回合。
  */
 /**
  * 事实库与 MC 源码（P5-D11）：接口知识，不是此刻的世界状态，进所有回合。
@@ -73,14 +74,22 @@ const TREE_KNOWLEDGE_TOOLS = Object.freeze(KNOWLEDGE_TOOLS.filter((name) => name
 export const HISTORY_TOOLS = Object.freeze(['task_search', 'task_get'])
 const PATCH_TOOLS = Object.freeze([...TREE_KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'bt_view', 'bt_inspect', 'bt_write_code', 'bt_submit_patch', 'bt_abort_task'])
 export const PATCH_TYPES = Object.freeze(['recover', 'escalate', 'failed', 'died'])
+/**
+ * 复盘 / 整理回合的只读数据查询（2026-12-01，用户决定）：nbt_query（记忆世界）、json_query（白名单数据文件）。
+ * 这两个回合不产出树，I13（"树要用的数据由树自己读"）管不到；之前复盘只能看树自己读过的值，
+ * 树没读地形时复盘就没有地形证据（模拟起伏路线题：复盘想查台阶被拒，只能从位置 / 速度推测）。
+ * 训练时下一轮要等复盘 / 整理结束才开（trainer 的"等复盘 / 整理结束"），这时记忆世界还是这一轮的场地。
+ * mod_query 仍不给：读的是实时状态，任务结束后现场已经变了（看快照，见 index.js 的 IN_REVIEW）。
+ */
+export const REVIEW_DATA_TOOLS = Object.freeze(['nbt_query', 'json_query'])
 /** 复盘（P4 §3.2）：任务已结束，没有树可改；bt_inspect 不给 live（由执行器拒绝）。 */
 /** capsule_describe 也给复盘（2026-11-07）：只能改这次任务用到的 / 本次复盘存下的条目的说明，好把实测写进说明 */
 /** capsule_repin（docs/胶囊换引用设计方案.md R6）：只在复盘回合 */
-const REFLECT_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'task_motion', 'bt_view', 'bt_inspect', 'capsule_save', 'capsule_candidate', 'capsule_repin', 'capsule_describe', 'task_assess', 'bt_reflect_done'])
+const REFLECT_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, ...REVIEW_DATA_TOOLS, 'task_motion','bt_view', 'bt_inspect', 'capsule_save', 'capsule_candidate', 'capsule_repin', 'capsule_describe', 'task_assess', 'bt_reflect_done'])
 /** 只在复盘回合可用的工具（guard 据此拒绝其他回合的调用） */
 export const REFLECT_ONLY_TOOLS = Object.freeze(['capsule_save', 'capsule_candidate', 'capsule_repin', 'task_assess', 'bt_reflect_done'])
 /** 整理（整理方案 §5.4）：接口知识 + 下架 / 改说明 / 结束。不给 capsule_save：不经任务验证的新代码不进库 */
-const CURATE_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, 'task_motion', 'capsule_retire', 'capsule_describe', 'bt_curate_done'])
+const CURATE_TOOLS = Object.freeze([...KNOWLEDGE_TOOLS, ...HISTORY_TOOLS, ...REVIEW_DATA_TOOLS, 'task_motion','capsule_retire', 'capsule_describe', 'bt_curate_done'])
 /** 只在整理回合可用的工具（guard 据此拒绝其他回合的调用） */
 export const CURATE_ONLY_TOOLS = Object.freeze(['capsule_retire', 'bt_curate_done'])
 /** 只在复盘 / 整理回合可用的工具（guard 据此拒绝其他回合的调用） */

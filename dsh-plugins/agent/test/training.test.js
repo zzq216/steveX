@@ -5936,7 +5936,7 @@ test('land route sampling on flat ground (第七稿 Q4): start and goal within d
   assert.equal(land.sampleOnGraph(graph, rngOf(3), { dist: { lo: 95, hi: 99 } }), null)
 })
 
-test('land route on rough ground (第七稿 Q4): the shortest path is simplified into a polyline whose corridor has no steps, hazards or field edge; a straight flat path is one segment', () => {
+test('land route on rough ground (第七稿 Q4): the shortest path is simplified into a polyline whose corridor has no ledge above one step, hazards or field edge (steps may be crossed at an angle, 2026-12-01); a straight flat path is one segment', () => {
   const w = 32
   const flat = land.buildGraph(gridFromHeights(new Array(w * w).fill(0), w), fieldOf(w))
   const top = (g, x, z) => g.top[z * w + x]
@@ -5949,14 +5949,20 @@ test('land route on rough ground (第七稿 Q4): the shortest path is simplified
   const verts = land.simplifyPath(haz, around, 0.5)
   assert.ok(verts && verts.length >= 3, 'goes around the hazard')
   for (let i = 1; i < verts.length; i++) assert.equal(land.corridorOk(haz, verts[i - 1], verts[i], 0.5), true)
-  // 一道 1 格的坎（x = 16 起高 1 格）：垂直穿过可以（中心线跳上去，两侧和中心同高）；贴着坎走时，走廊一侧伸到坎上就不行
+  // 一级 1 格的台阶（x = 16 起高 1 格）：垂直穿过、斜着穿过都可以（2026-12-01 起两侧和中心差一级台阶也算合格）；
+  // 贴着台阶走时走廊一侧伸到台阶上也可以（偏过去最多迈上 / 走下一级）；2 格高的坎不行
   const h = new Array(w * w).fill(0)
   for (let z = 0; z < w; z++) for (let x = 16; x < w; x++) h[z * w + x] = 1
   const step = land.buildGraph(gridFromHeights(h, w), fieldOf(w))
   assert.equal(land.corridorOk(step, top(step, 4, 8), top(step, 24, 8), 0.5), true)
-  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 0.5), true, '半宽 0.5：走廊就是第 15 列，边缘压在坎的边界上不算')
-  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 1), false, '半宽 1：走廊一侧伸到坎上')
-  // 起伏地形：出得了题，沿折线每段的走廊都合格
+  assert.equal(land.corridorOk(step, top(step, 4, 4), top(step, 24, 20), 0.5), true, '斜着跨过一级台阶')
+  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 0.5), true, '半宽 0.5：走廊就是第 15 列，边缘压在台阶的边界上不算')
+  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 1), true, '半宽 1：走廊一侧伸到一级台阶上')
+  const h2 = h.map((v) => v * 2)
+  const ledge = land.buildGraph(gridFromHeights(h2, w), fieldOf(w))
+  assert.equal(land.corridorOk(ledge, top(ledge, 15, 2), top(ledge, 15, 20), 1), false, '半宽 1：走廊一侧伸到 2 格高的坎上')
+  // 起伏地形：出得了题，沿折线每段的走廊都合格；不再被台阶切成一串 1 格的锯齿（task-20261201110854-4：44 格 23 段）
+  const legCounts = []
   for (let seed = 1; seed <= 6; seed++) {
     const s = land.syntheticHeights(seed, 64, { lo: 4, hi: 8 }, { lo: 1, hi: 2 })
     const g = land.buildGraph(gridFromHeights(s.heights, 64), fieldOf(64))
@@ -5965,7 +5971,9 @@ test('land route on rough ground (第七稿 Q4): the shortest path is simplified
     assert.equal(t.legs.length, t.points.length + 1)
     const ids = vertsOf(t).map((p) => g.top[(p[2] - 0.5 - 9984) * 64 + (p[0] - 0.5 - 10496)])
     for (let i = 1; i < ids.length; i++) assert.equal(land.corridorOk(g, ids[i - 1], ids[i], 0.5), true, `seed ${seed} leg ${i}`)
+    legCounts.push(t.legs.length)
   }
+  assert.ok(legCounts.every((n) => n <= 3), `每条 24–56 格的路线最多 3 段：${legCounts.join(',')}`)
 })
 
 test('land offset and edge points (第四稿 Q19, Q20；第七稿改为路线点): offset 0–16 per axis, reproducible, drawn last; edge = min(drawn, n) route points on the outermost ring, the rest ≥ 2 from the edge; edge 0 samples exactly as before', () => {
@@ -6150,7 +6158,7 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15；第七稿): land-build before 
   assert.equal(r.hurt, false)
   assert.deepEqual(r.memoryInfo.prefilled, { terrain: 1024 })
   const text = h.instructions[0]
-  assert.match(text, new RegExp(`^你站在 \\(\\d+\\.5, 101, \\d+\\.5\\)。请以最快速度沿下面这条路线走到终点 \\(\\d+\\.5, 101, \\d+\\.5\\)。路线是从起点出发、依次连到下面各点、最后连到终点的折线，一共 ${r.points.length + 1} 段：`))
+  assert.match(text, new RegExp(`^你站在 \\(\\d+\\.5, 101, \\d+\\.5\\)。地面是平的，没有高低起伏。请以最快速度沿下面这条路线走到终点 \\(\\d+\\.5, 101, \\d+\\.5\\)。路线是从起点出发、依次连到下面各点、最后连到终点的折线，一共 ${r.points.length + 1} 段：`))
   assert.match(text, /\n1\. \(\d+\.5, 101, \d+\.5\)\n2\. /)
   assert.match(text, /离它的水平距离不超过 0\.5 格，脚比它高不超过 1\.5 格、低不超过 1 格/)
   assert.match(text, /离当前段（那条线段）的水平距离要一直不超过 0\.5 格。超过就算偏离路线，本轮不算做对/)
@@ -6216,6 +6224,24 @@ test('land goal run on real terrain (Q3, Q9, Q10): rejected windows are tried in
   assert.ok(m.calls.some(([method]) => method === 'arena/finish'))
 })
 
+test('land task text states the ground (§8 第 18 条): one fact sentence per ground for route and goal, right after the start; no method, no memory hint; an unknown ground is an error', () => {
+  const picked = (ground) => ({ ground, start: [10500.5, 103, 10000.5], goal: [10530.5, 106, 10020.5], points: [[10510.5, 104, 10005.5]], routeWidth: 0.5, offLimit: 2 })
+  const facts = {
+    flat: '地面是平的，没有高低起伏。',
+    synthetic: '地面有起伏：有台阶、坎和坡，场地里还有悬崖和坑。',
+    terrain: '地面是从真实世界复制来的地形：有起伏，可能有树、水和各种方块。'
+  }
+  assert.deepEqual(land.GROUND_FACT, facts)
+  for (const [ground, fact] of Object.entries(facts)) {
+    const r = land.route.instruction({}, picked(ground), prompts)
+    assert.ok(r.startsWith(`你站在 (10500.5, 103, 10000.5)。${fact}请以最快速度沿下面这条路线走到终点 (10530.5, 106, 10020.5)。`), r)
+    const g = land.goal.instruction({}, { ...picked(ground), points: [] }, prompts)
+    assert.ok(g.startsWith(`你站在 (10500.5, 103, 10000.5)。${fact}请以最快速度走到 (10530.5, 106, 10020.5)，`), g)
+    for (const text of [r, g]) assert.doesNotMatch(text, /记忆|预填|nbt_query|刹车|减速|绕开|台阶在/, `${ground}：只写地面是什么样`)
+  }
+  assert.throws(() => land.route.instruction({}, picked('moon'), prompts), /没有地面说明：ground=moon/)
+})
+
 test('land route debrief lists per-leg times: length, turn at each end, ticks and speed; an unreached leg says so; goal rounds have none (候选评估证据补充 E1)', () => {
   // 数字取自 task-20261201094554-12
   const base = {
@@ -6279,7 +6305,7 @@ test('land route judge (第七稿 Q4 结果 A、Q10): reaching after going off r
   assert.equal(Math.min(...b.heights), 0)
   assert.ok(Array.isArray(r.cliffs))
   assert.equal(r.legs.length, r.points.length + 1)
-  assert.match(land.debriefText(r), /：没有到达/)
+  assert.match(land.debriefText(r), /没有到达/, '没到的点 / 段写没有到达（2026-12-01 起这条起伏路线化简成了一段，只剩各段用时那一行）')
 
   // 旧 mod：不回 judge / width，停止整组
   const old = landHarness({ oldMod: true })

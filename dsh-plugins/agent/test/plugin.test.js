@@ -235,13 +235,14 @@ test('P1 适配层：/bt task → followup → 回合绑定（守卫按请求放
   assert.equal(agent.steers.length, 1)
   assert.equal(guardReason('mod_query', agent), undefined, '回合结束，回到会话名单')
 
-  // 复盘回合（2026-11-09）：被拒的查询给"复盘能看到同样内容的地方"，而不是"写进树里"
+  // 复盘回合：nbt_query / json_query 直接可用（2026-12-01）；mod_query 仍被拒，给"复盘能看到同样内容的地方"（快照），而不是"写进树里"
   const { bridge } = ctx.stevexBt
   bridge.requests.set('cR', { requestId: 'cR', type: 'reflect', taskId: 't-x', sessionId: 's1', answered: false, closed: false })
   await emit('agent/pre-step', { agent, turn: 7, step: 1 }, enter([{ role: 'user', source: { kind: 'stevex-bt', requestId: 'cR' } }]))
-  assert.match(guardReason('json_query', agent), /bt_inspect \{ what: "blackboard"/)
-  assert.doesNotMatch(guardReason('json_query', agent), /Put the same params into the tree/)
+  assert.equal(guardReason('json_query', agent), undefined)
+  assert.equal(guardReason('nbt_query', agent), undefined)
   assert.match(guardReason('mod_query', agent), /what: "snapshot"/)
+  assert.doesNotMatch(guardReason('mod_query', agent), /Put the same params into the tree/)
   // 离线运行代码工具设计方案 §3.4：run_code 放行（它只在 PTC 预设的会话里存在），在请求回合里按请求计数
   assert.equal(guardReason('run_code', agent), undefined)
   assert.equal(bridge.requests.get('cR').codeRuns, 1, '复盘回合里调一次 run_code 记在请求上')

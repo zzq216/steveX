@@ -640,7 +640,9 @@ export function simplifyPath(graph, path, width) {
 /**
  * 从节点 a 到节点 b 的这一段走廊合不合格（Q4）：沿中心线每 0.1 格取一点，
  * 中心线经过的相邻两列之间要能走（可走性图里有这条边，同 Q5）；中心线两侧各 width 格处的格子要能站、不危险、
- * 和中心线所在那一面的高差不超过 0.6（走廊里没有坎）、在场地里。最后要正好走到 b 那一面。
+ * 和中心线所在那一面的高差不超过 1 格（JUMP_UP：偏到那里最多是迈上 / 走下一级台阶，不会掉血）、在场地里。最后要正好走到 b 那一面。
+ * 2026-12-01 从 0.6（STEP_UP）放宽到 1：0.6 时斜着跨过一级台阶的段（两侧和中心先后碰到台阶）都不合格，
+ * 有台阶的地形上路线被切成一串 1–1.41 格、处处 45° 的锯齿（task-20261201110854-4：44 格 23 段），和 ② 场景"沿路线上台阶、走下坎"不符
  */
 export function corridorOk(graph, a, b, width) {
   const A = graph.nodes[a], B = graph.nodes[b]
@@ -670,7 +672,7 @@ export function corridorOk(graph, a, b, width) {
       if (side < 0) return false
       const ok = graph.byCol[side].some((id) => {
         const nd = graph.nodes[id]
-        return !nd.hazard && nd.clear >= HEADROOM && Math.abs(nd.feet - feet) <= STEP_UP + 1e-6
+        return !nd.hazard && nd.clear >= HEADROOM && Math.abs(nd.feet - feet) <= JUMP_UP + 1e-6
       })
       if (!ok) return false
     }
@@ -940,6 +942,16 @@ function legTimeLines(record) {
 
 const GROUND_TEXT = { flat: '平地', synthetic: '模拟起伏地形', terrain: '真实世界地形' }
 
+/**
+ * 任务文案里的地面说明（§8 第 18 条）：只写地面是什么样，不写台阶在哪、路线绕没绕开悬崖、该怎么走。
+ * 2026-12-01 之前三种地形同一份文案：模拟起伏的两轮规划都没查地形、直接套用"平地折线走廊题"的胶囊，复盘再去改平地胶囊。
+ */
+export const GROUND_FACT = {
+  flat: '地面是平的，没有高低起伏。',
+  synthetic: '地面有起伏：有台阶、坎和坡，场地里还有悬崖和坑。',
+  terrain: '地面是从真实世界复制来的地形：有起伏，可能有树、水和各种方块。'
+}
+
 // ── 文案（Q7）───────────────────────────────────────────────────────────
 
 const coord = (p) => `(${p[0].toFixed(1)}, ${Number.isInteger(p[1]) ? p[1] : p[1].toFixed(1)}, ${p[2].toFixed(1)})`
@@ -1033,9 +1045,11 @@ function makeTask(type) {
     },
 
     instruction(ctx, picked, prompts) {
-      // Q7：写目标和规则；不说怎么走、怎么查记忆、怎么规划，不说场地多大、掉下去会怎样、记忆里有没有预填
+      // Q7：写目标和规则；不说怎么走、怎么查记忆、怎么规划，不说场地多大、掉下去会怎样、记忆里有没有预填。
+      // 地面是什么样（GROUND_FACT）是题目的事实，要写（§8 第 18 条）
+      if (!GROUND_FACT[picked.ground]) throw new Error(`没有地面说明：ground=${picked.ground}`)
       return renderTemplate(prompts.training[type], {
-        start: coord(picked.start), goal: coord(picked.goal), n: picked.points.length, legs: picked.points.length + 1, points: pointsText(picked),
+        start: coord(picked.start), goal: coord(picked.goal), ground: GROUND_FACT[picked.ground], n: picked.points.length, legs: picked.points.length + 1, points: pointsText(picked),
         width: type === 'route' ? metres(picked.routeWidth) : '', limit: type === 'route' ? metres(picked.offLimit) : ''
       })
     },
