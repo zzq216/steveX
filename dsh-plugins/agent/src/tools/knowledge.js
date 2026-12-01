@@ -32,6 +32,16 @@ export function knowledgeTools({ registry, library, stats = null, history = null
   const render = (_args, value) => textBlocks(jsonText(value, maxOutputChars))
   // 胶囊的已知问题（任务历史方案 H8）：复盘时记下、还待验证的
   const notesOf = (ref) => history?.notesFor(ref) ?? []
+  // 已知问题一次给一页（2026-11-30）：从新到旧，每页 capsuleIssuesMax 条（缺省 10），其余用 issuesOffset 翻
+  const ISSUE_PAGE = history?.config?.capsuleIssuesMax ?? 10
+  const issuesPage = (ref, entry, offset) => {
+    const all = [...notesOf(ref)].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+    if (!all.length) return {}
+    const from = Number.isInteger(offset) && offset > 0 ? offset : 0
+    const page = all.slice(from, from + ISSUE_PAGE).map((n) => ({ ...n, version: n.hash === entry.hash ? '这个版本' : n.hash ? `针对 @${n.hash}` : '版本未知' }))
+    const next = from + ISSUE_PAGE < all.length ? from + ISSUE_PAGE : null
+    return { knownIssues: page, ...(all.length > ISSUE_PAGE || from ? { knownIssuesTotal: all.length, knownIssuesOffset: from } : {}), ...(next !== null ? { knownIssuesNext: next } : {}) }
+  }
   // 使用统计（整理方案 §4）：只展示，不参与排序；没有数据写"尚无记录"（没用过 ≠ 没用）
   const keyOf = (ref) => ref.slice(0, ref.lastIndexOf('@'))
   const usageDetail = (ref, entry) => {
@@ -78,6 +88,16 @@ export function knowledgeTools({ registry, library, stats = null, history = null
     if (!stats) return '（没有统计）'
     return stats.ran(ref) ? usageSummary(stats.get(ref), kind, keyOf(ref)) : '未执行'
   }
+  // 候选的结局（2026-11-30）：转正 / 放弃 / 被修订掉，带理由——不写出来，复盘看不出一个版本是故意放弃的，会把它又存回候选
+  const outcomeOf = (record) => {
+    const pick = (o) => ({ ...(o.at ? { at: o.at } : {}), ...(o.by ? { by: o.by } : {}), ...(o.reason ? { reason: o.reason } : {}) })
+    return {
+      ...(record?.promoted ? { promoted: pick(record.promoted) } : {}),
+      ...(record?.discarded ? { discarded: pick(record.discarded) } : {}),
+      ...(record?.revised ? { revised: { ...(record.revised.at ? { at: record.revised.at } : {}), ...(record.revised.by ? { by: `@${record.revised.by}` } : {}) } } : {}),
+      ...(record?.keeps?.length ? { keeps: record.keeps.map(pick) } : {})
+    }
+  }
   const versionChain = (key, latestHash, kind) => {
     if (!versions) return null
     const chain = versions.chain(key, latestHash, 5)
@@ -86,15 +106,17 @@ export function knowledgeTools({ registry, library, stats = null, history = null
       parent: record?.parent ?? null,
       ...(record?.at ? { at: record.at } : {}),
       change: record?.change ?? '（没有记录）',
+      ...(record?.changes?.length ? { changes: record.changes } : {}),
       ...(record?.none ? { none: record.none } : {}),
       // 换引用产生的版本（换引用方案 R3）：只换了这些引用
       ...(record?.repin?.length ? { repin: record.repin.map((r) => `${r.ref} @${r.from.join('/@')} → @${r.to}`) } : {}),
-      ...(record?.claims?.length ? { claims: record.claims.map((c) => ({ better: c.better === 'new' ? `这一版（@${hash}）` : `旧版（@${record.parent}）`, when: c.when, basis: c.basis, ...(c.evidence ? { evidence: c.evidence } : {}), status: c.status, ...(c.reviews?.length ? { reviews: c.reviews } : {}) })) } : {}),
+      ...(record?.claims?.length ? { claims: record.claims.map((c) => ({ ...(c.change ? { change: c.change } : {}), better: c.better === 'new' ? `这一版（@${hash}）` : `旧版（@${record.parent}）`, when: c.when, basis: c.basis, ...(c.evidence ? { evidence: c.evidence } : {}), status: c.status, ...(c.reviews?.length ? { reviews: c.reviews } : {}) })) } : {}),
+      ...outcomeOf(record),
       usage: versionUsage(`${key}@${hash}`, kind),
       knownIssues: notesOf(key).filter((n) => n.hash === hash).length
     }))
     const inChain = new Set(chain.map((c) => c.hash))
-    const others = library.versionHashes(key).filter((h) => !inChain.has(h)).map((h) => ({ ref: `${key}@${h}`, usage: versionUsage(`${key}@${h}`, kind) }))
+    const others = library.versionHashes(key).filter((h) => !inChain.has(h)).map((h) => ({ ref: `${key}@${h}`, ...outcomeOf(versions.get(key, h)), usage: versionUsage(`${key}@${h}`, kind) }))
     return { rows, others }
   }
   /**
@@ -124,8 +146,11 @@ export function knowledgeTools({ registry, library, stats = null, history = null
     return {
       ref: `${key}@${hash}`, use: `${key}@candidate`,
       change: record?.change ?? '（没有记录）',
+      // 候选与问题核对改进设计方案 §2.1 / §1.2：分条的改动、留过几次
+      ...(record?.changes?.length ? { changes: record.changes } : {}),
+      ...(record?.keeps?.length ? { keeps: record.keeps } : {}),
       ...(record?.candidate?.revises ? { revises: `@${record.candidate.revises}` } : {}),
-      ...(record?.claims?.length ? { claims: record.claims.map((c) => ({ better: c.better === 'new' ? '候选' : '当前版', when: c.when, basis: c.basis, status: c.status })) } : {}),
+      ...(record?.claims?.length ? { claims: record.claims.map((c) => ({ ...(c.change ? { change: c.change } : {}), better: c.better === 'new' ? '候选' : '当前版', when: c.when, basis: c.basis, status: c.status })) } : {}),
       usage: versionUsage(`${key}@${hash}`, kind)
     }
   }
@@ -276,8 +301,9 @@ export function knowledgeTools({ registry, library, stats = null, history = null
     {
       name: 'capsule_get',
       description: [
-        '取一个胶囊条目的说明（做什么、什么前提下用）、完整契约（signature：inputs / outputs / returns）、正文（代码或子树）与使用统计（这个版本、同名所有版本、最近的错误样本、转正前作为草稿时的数字、从任务树的节点存下的子树保存前那个原节点的执行数字、在几种参数组合上成功过与没成功过的组合）。ref 可以省略 @hash，取最新版。同名有多个版本时带 versionChain：从最新版沿替换关系往前最多 5 版，每版写改了什么、替换时记下的判断（哪一版在什么情况下更好、实测 / 推测、核对状态）、这一版的使用（"未执行" / "已归档"）与已知问题数；不在链上的旧版本列在 otherVersions；versions = 同名版本数（≥2 才有），untested = 这一版还没在任务里执行过，olderBetterWhen = 替换时记下的"旧版在什么情况下更好"（最多 2 条；要用旧版就写带 @hash 的引用）。',
+        '取一个胶囊条目的说明（做什么、什么前提下用）、完整契约（signature：inputs / outputs / returns）、正文（代码或子树）与使用统计（这个版本、同名所有版本、最近的错误样本、转正前作为草稿时的数字、从任务树的节点存下的子树保存前那个原节点的执行数字、在几种参数组合上成功过与没成功过的组合）。ref 可以省略 @hash，取最新版。同名有多个版本时带 versionChain：从最新版沿替换关系往前最多 5 版，每版写改了什么、替换时记下的判断（哪一版在什么情况下更好、实测 / 推测、核对状态）、这一版的使用（"未执行" / "已归档"）与已知问题数，当过候选的写结局（promoted 转正 / discarded 放弃 / revised 被修订掉，带时间与理由）；不在链上的旧版本列在 otherVersions（同样带结局）；versions = 同名版本数（≥2 才有），untested = 这一版还没在任务里执行过，olderBetterWhen = 替换时记下的"旧版在什么情况下更好"（最多 2 条；要用旧版就写带 @hash 的引用）。',
         '正文按行号列在最后（子树按 JSON 分行）；放不下时只列前面能放下的行，并写明共几行——后面的用 start（从第几行起）/ lines（读几行）接着读，这时只返回那一段正文。只要契约与统计、不要正文：withBody: false。',
+        'knownIssues = 这个名字上挂着、还没解决的已知问题（open 待验证 / blocked 受能力限制；来自以往复盘，node = 子树里的节点 id，version = 针对哪一版），从新到旧一次给一页，其余用 issuesOffset 翻。',
         '候选版本：有候选的条目带 candidate（候选的引用、改了什么、判断、使用）；ref 写 "名字@candidate" 取候选本身（带 isCandidate、current）。against = "candidate" / "current" / "@hash" 时附上 diff：from = against 那一版，to = ref 这一版；子树按节点给 added / removed / changed，代码按行给增删（op、行号、内容）和 signatureChanged。'
       ].join('\n'),
       parameters: {
@@ -285,7 +311,8 @@ export function knowledgeTools({ registry, library, stats = null, history = null
         start: { type: 'integer', description: '只读正文：从第几行起（1 起算）。给了 start 或 lines 就只返回这一段正文' },
         lines: { type: 'integer', description: `只读正文：读几行（默认 ${BODY_PAGE_LINES}，最多 ${BODY_MAX_LINES}）` },
         withBody: { type: 'boolean', description: 'false = 不带正文，只要契约、统计与版本链' },
-        against: { type: 'string', description: '和哪一版比："candidate"（候选）、"current"（当前版）或 "@hash"；给了就在结果里附上差异' }
+        against: { type: 'string', description: '和哪一版比："candidate"（候选）、"current"（当前版）或 "@hash"；给了就在结果里附上差异' },
+        issuesOffset: { type: 'integer', description: `knownIssues 从第几条起（0 起算，缺省 0）：已知问题从新到旧一次给 ${ISSUE_PAGE} 条，多于这些时结果带 knownIssuesTotal 与下一页的 knownIssuesNext` }
       },
       output: { schema: JSON_OUTPUT, render: (args, value) => textBlocks(renderCapsule(args, value, maxOutputChars)) },
       isConcurrencySafe: () => true,
@@ -313,7 +340,7 @@ export function knowledgeTools({ registry, library, stats = null, history = null
           ...(info?.retired ? { retired: info.retired } : {}),
           ...(info && info.hash !== entry.hash ? { latest: `${key}@${info.hash}` } : {}),
           ...(stats ? { usage: usageDetail(ref, entry) } : {}),
-          ...(notesOf(ref).length ? { knownIssues: notesOf(ref).map((n) => ({ ...n, version: n.hash === entry.hash ? '这个版本' : n.hash ? `针对 @${n.hash}` : '版本未知' })) } : {}),
+          ...issuesPage(ref, entry, args.issuesOffset),
           ...(!host && info ? versionInfo(ref) : {}),
           ...(!host && info ? chainFields(key, info.hash, entry) : {}),
           ...(host ? { host: true, note: '宿主实现的内置查询：参数只许字面量' } : { body: entry.body })

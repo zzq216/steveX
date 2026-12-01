@@ -143,7 +143,7 @@ export function renderDirectory(dir) {
   return lines.join('\n')
 }
 
-export const INSPECT_KINDS = Object.freeze(['events', 'snapshot', 'node', 'eval', 'blackboard', 'live', 'versions', 'tree', 'sources', 'motion'])
+export const INSPECT_KINDS = Object.freeze(['events', 'snapshot', 'node', 'eval', 'blackboard', 'live', 'versions', 'tree', 'sources', 'motion', 'issues'])
 
 /**
  * bt_inspect（§4.4）：只看当前任务。
@@ -243,6 +243,9 @@ export async function inspect(task, args, deps) {
     case 'motion':
       // 陆地寻路方案 Q22：由 Bridge.inspect 在复盘回合里接住；走到这里 = 不在复盘回合
       return { ok: false, error: 'motion 只在陆地寻路训练场那一轮的复盘里可看' }
+    case 'issues':
+      // 2026-11-30：由 Bridge.inspect 在复盘回合里接住；走到这里 = 不在复盘回合
+      return { ok: false, error: 'issues 只在复盘回合可看（挂在这次执行过的胶囊上的待核对问题）' }
   }
   return { ok: false, error: `unhandled ${what}` }
 }

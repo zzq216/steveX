@@ -7,9 +7,14 @@ import { capsuleNameProblem, repinTree, saveCapsule, saveDraft } from '../capsul
 import { CapsuleVersions } from '../capsules/versions.js'
 import { collectEvidence, checkLiterals, addShownValues, addSnapshotValues, seenLiteralHits, valueKey } from '../capsules/literals.js'
 import { walkSpec } from '../bt/build.js'
+import { diffSpecs } from '../bt/diff.js'
+import { planPatch } from '../bt/patch.js'
+import { compileTree } from '../bt/compiler.js'
 import { libraryRows, renderLibrary, checkReason, appendCurateLog, lastDoneCurate, lastCurateSeq, curateScope, renderScope, scopeCounts, treeRefs } from '../capsules/curate.js'
 import { renderTemplate } from './prompts.js'
-import { formatProfile } from '../history/profile.js'
+import { formatProfile, callLines } from '../history/profile.js'
+import { groupByNode } from '../history/store.js'
+import crypto from 'node:crypto'
 import { loadMotion, motionSummary, queryMotion } from '../bt/motion.js'
 import { usageSummary } from '../capsules/stats.js'
 
@@ -117,7 +122,7 @@ export class Bridge {
    * @param {object} [options.curate]    { everyTasks, listLimit }（整理方案 §5.2 / §5.3）
    * @param {(sessionId, message) => boolean} [options.deliverIdle]  等会话空闲再 followup（自动整理可能在别的回合中途触发）；缺省 = deliver
    */
-  constructor({ executor, library, sandbox, prompts, deliver, notify = () => {}, runtimeDir = null, maxInvalidAttempts = 3, releaseTask = () => {}, onBind = () => {}, log = () => {}, now = () => Date.now(), registry = null, reflect = {}, stats = null, curate = {}, deliverIdle = null, history = null, taskUsage = null, openReviewSession = null, notifyIdle = null, reflectHoldMs = 60000, candidates = {} }) {
+  constructor({ executor, library, sandbox, prompts, deliver, notify = () => {}, runtimeDir = null, maxInvalidAttempts = 3, releaseTask = () => {}, onBind = () => {}, log = () => {}, now = () => Date.now(), registry = null, reflect = {}, stats = null, curate = {}, deliverIdle = null, history = null, taskUsage = null, openReviewSession = null, notifyIdle = null, reflectHoldMs = 60000, candidates = {}, factExists = null }) {
     this.executor = executor
     this.library = library
     this.sandbox = sandbox
@@ -131,7 +136,9 @@ export class Bridge {
     this.reflectHoldMs = reflectHoldMs
     this.reflectSeq = 0
     // 候选版本实测设计方案 D3：训练任务（startPlanning 时标的）的规划 / 展开 / 修复请求写"优先用候选"
-    this.candidateConfig = { prefer: 'training', ...candidates }
+    this.candidateConfig = { prefer: 'training', maxKeeps: 3, ...candidates }
+    /** 出处检查用（候选与问题核对改进设计方案 §3.2）：(事实名) => 事实库里有没有 */
+    this.factExists = factExists
     this.trainingTasks = new Set()
     this.stats = stats
     // 任务历史（任务历史方案）：null = 不记；taskUsage(taskId, sessionId) → { turns, tokens }
@@ -482,7 +489,7 @@ export class Bridge {
       directory: renderReflectDirectory(directory),
       tree: renderTree(task.spec, { statuses: statusMap(task) }),
       profile: this.history ? `${formatProfile(this.history.profile(task.taskId))}\n${renderLlmLine(this.llmUsage(task.taskId, sessionId), this.history.profile(task.taskId))}` : '（没有启用任务历史）',
-      review: this.history ? renderOpenIssues(this.history.openIssues(req.predecessors, { taskId: task.taskId })) : '（没有启用任务历史）',
+      review: this.history ? this.renderReviewQueue(req) : '（没有启用任务历史）',
       versionClaims: renderVersionClaims(req.versionClaims),
       candidates: this.renderCandidateUse(req.candidateUse),
       compare: this.history ? renderCompare({ ...this.history.profile(task.taskId), ...this.llmUsage(task.taskId, sessionId) }, req.predecessors.map((id) => this.history.read(id)).filter(Boolean)) : '（没有启用任务历史）',
@@ -568,13 +575,14 @@ export class Bridge {
    * capsule_save（P4 §4）。
    * @returns {{ ok: true, ref, created, rewritten?, from?, keptLiterals? } | { ok: false, errors: string[] } | { ok: false, error }}
    */
-  saveCapsule({ sessionId, requestId, folder, name, description, from, signature, body, preconditions, replaces, keepLiterals, versionNote, candidate = false, revises }) {
+  saveCapsule({ sessionId, requestId, folder, name, description, from, signature, body, preconditions, replaces, keepLiterals, versionNote, candidate = false, revises, patch, dryRun = false }) {
     const check = this.checkRequest(sessionId, requestId, 'reflect')
     if (check.error) return { ok: false, error: check.error }
     const { req } = check
     const errors = []
     if (folder !== 'code' && folder !== 'trees') errors.push('folder must be "code" or "trees"')
-    if (typeof description !== 'string' || !description.trim()) errors.push('description is required: one line saying what it does and when it applies — it is the line the planner sees in the capsule list')
+    // 补丁（胶囊补丁保存设计方案）：description 可以不写，沿用 base 那一版的说明
+    if (patch === undefined && (typeof description !== 'string' || !description.trim())) errors.push('description is required: one line saying what it does and when it applies — it is the line the planner sees in the capsule list')
     if (errors.length) return { ok: false, errors }
 
     const key = `${folder}/${name}`
@@ -592,6 +600,8 @@ export class Bridge {
       const checked = CapsuleVersions.check(versionNote)
       if (!checked.ok) return { ok: false, errors: checked.errors }
       versionNote = checked.note
+      // 一个候选带几处改动（候选与问题核对改进设计方案 §2.1）：只用于子树，节点在 check 钩子里对着差异核
+      if (versionNote.changes && folder !== 'trees') return { ok: false, errors: ['versionNote.changes 只用于子树（trees/…）：代码胶囊的改动就是整段代码，写 change + claims'] }
     } else if (replaces !== undefined) {
       return { ok: false, errors: [`replaces given, but there is no ${key} in the library yet`] }
     }
@@ -612,9 +622,23 @@ export class Bridge {
       return { ok: false, errors: [`${key} has a candidate @${currentCandidate} that ran in this task: decide on it first with capsule_candidate (promote / discard), then replace the current version`] }
     }
 
+    // 补丁（胶囊补丁保存设计方案 §2）：在 base 那一版的执行格式正文上应用 ops，已有节点 id 不变，新节点 <锚点>.x<n>
+    let compiled = false
+    let patched = null
+    if (patch !== undefined) {
+      const made = this.applyCapsulePatch({ key, folder, existing, replaces, patch, body, from })
+      if (!made.ok) return made
+      patched = made
+      body = made.body
+      compiled = true
+      signature ??= made.base.signature
+      if (typeof description !== 'string' || !description.trim()) description = made.base.description ?? existing.description ?? ''
+      if (preconditions === undefined && made.base.preconditions?.length) preconditions = made.base.preconditions
+    }
+
     // 子树的 body 写成了 JSON 文本（同一个参数存代码胶囊时就是源码字符串，容易混）：能解析成对象就照常用，
     // 解析不了就直接说明收到的是字符串（2026-11-15 复盘 c5：23 次字符串 body 都被当成"节点格式不对"）
-    if (folder === 'trees' && typeof body === 'string') {
+    if (folder === 'trees' && typeof body === 'string' && !compiled) {
       let parsed
       try {
         parsed = JSON.parse(body)
@@ -648,7 +672,7 @@ export class Bridge {
 
     let hits = []
     const result = saveCapsule({ library: this.library, sandbox: this.sandbox, registry: this.registry }, folder, entry, {
-      candidate: Boolean(candidate),
+      candidate: Boolean(candidate), compiled, dryRun: Boolean(dryRun),
       // 候选子树（D1）：引用同一次复盘存下的候选、没写哈希的，钉到候选
       pinCandidate: candidate && folder === 'trees' ? (ref) => req.candidatesSaved?.get(ref) ?? null : null,
       rewriteDraft: (ref) => {
@@ -659,6 +683,10 @@ export class Bridge {
       },
       check: (kind, compiled) => {
         const errors = kind === 'trees' && from !== undefined ? missingReads(req, from, compiled) : []
+        if (kind === 'trees' && versionNote?.changes) {
+          const old = this.library.tryGet(`${key}@${replaces}`)
+          if (old) errors.push(...checkChangeNodes(versionNote.changes, changedNodes(old.body, compiled)))
+        }
         if (!this.reflectConfig.literalCheck) return errors
         const outcome = checkLiterals({
           folder: kind, body: compiled, keep: keepLiterals ?? {}, registry: this.registry,
@@ -669,6 +697,16 @@ export class Bridge {
       }
     })
     if (!result.ok) return result
+    // 试算（§2.3）：校验都过了，不写库；给出相对 base（补丁）/ replaces 那一版的差异
+    if (result.dryRun) {
+      const baseRef = patched?.base ? `${key}@${patched.baseHash}` : existing ? `${key}@${replaces ?? existing.hash}` : null
+      const old = baseRef ? this.library.tryGet(baseRef) : null
+      return {
+        ok: true, dryRun: true, saved: false,
+        ...(folder === 'trees' && old ? { against: baseRef, diff: diffSpecs(old.body, result.body) } : {}),
+        ...(patched ? { newIds: patched.ids } : {}), ...(result.rewritten ? { rewritten: result.rewritten } : {})
+      }
+    }
     if (draft) req.promoted.set(draft.name, { hash: draft.hash, ref: result.ref })
     if (!req.saved.includes(result.ref)) req.saved.push(result.ref)
     const savedHash = result.ref.slice(result.ref.lastIndexOf('@') + 1)
@@ -689,7 +727,45 @@ export class Bridge {
     this.log(`[bt] reflect ${requestId}: saved ${result.ref}`)
     // 换引用方案 §3：存了同名新版，列出最新版还钉着它旧版的子树（只是信息）
     const pinnedOld = existing && savedHash !== replaces && !candidate ? this.library.staleDependents(key) : []
-    return { ok: true, ref: result.ref, created: result.created, ...(candidate ? { candidate: true, current: `${key}@${existing.hash}`, ...(result.previous ? { revised: `${key}@${result.previous}` } : {}) } : {}), ...(result.rewritten ? { rewritten: result.rewritten } : {}), ...(fromInfo ? { from: fromInfo } : {}), ...(keptLiterals ? { keptLiterals } : {}), ...(pinnedOld.length ? { pinnedOld } : {}), ...(notice ? { notice } : {}) }
+    return { ok: true, ref: result.ref, created: result.created, ...(patched ? { patchedFrom: `${key}@${patched.baseHash}`, newIds: patched.ids } : {}), ...(candidate ? { candidate: true, current: `${key}@${existing.hash}`, ...(result.previous ? { revised: `${key}@${result.previous}` } : {}) } : {}), ...(result.rewritten ? { rewritten: result.rewritten } : {}), ...(fromInfo ? { from: fromInfo } : {}), ...(keptLiterals ? { keptLiterals } : {}), ...(pinnedOld.length ? { pinnedOld } : {}), ...(notice ? { notice } : {}) }
+  }
+
+  /**
+   * 胶囊补丁（胶囊补丁保存设计方案 §2）：取 base 那一版（缺省 = replaces / 当前版）的执行格式正文，用 planPatch 应用 ops
+   * （root: null 不做时序检查；认 set；新节点 id = <锚点>.x<n>，不和已有的重）。
+   * @returns {{ ok: true, body, base, baseHash, ids } | { ok: false, errors: string[] }}
+   */
+  applyCapsulePatch({ key, folder, existing, replaces, patch, body, from }) {
+    if (folder !== 'trees') return { ok: false, errors: ['patch only works for trees (a tree capsule); a code capsule is saved as its full source in body'] }
+    if (body !== undefined) return { ok: false, errors: ['give either patch or body, not both'] }
+    if (from !== undefined) return { ok: false, errors: ['patch does not go with from: from saves a node of this task\'s tree; patch edits a library version'] }
+    if (!existing) return { ok: false, errors: [`${key} is not in the library yet: there is no version to patch; save it the first time with a full body`] }
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Array.isArray(patch.ops) || patch.ops.length === 0) {
+      return { ok: false, errors: ['patch must be { base?: "@<hash>", ops: [{ op, id, node? }, …] } with at least one op'] }
+    }
+    const baseHash = typeof patch.base === 'string' && patch.base.trim() ? patch.base.trim().replace(/^.*@/, '') : (replaces ?? existing.hash)
+    const base = this.library.tryGet(`${key}@${baseHash}`)
+    if (!base) return { ok: false, errors: [`patch.base: ${key}@${baseHash} is not a version of ${key} in the library (capsule_get shows its versions)`] }
+    const plan = planPatch({
+      spec: base.body, root: null, ops: patch.ops, version: 0, allowSet: true,
+      newId: (anchor, _n, taken) => {
+        let k = 1
+        while (taken.has(`${anchor}.x${k}`)) k++
+        return `${anchor}.x${k}`
+      },
+      compile: (node, rootId) => {
+        try {
+          const spec = compileTree(node, { kind: 'task', rootId })
+          let nodeCount = 0
+          walkSpec(spec, () => { nodeCount++ })
+          return { spec, check: { ok: true, errors: [], nodeCount } }
+        } catch (error) {
+          return { spec: null, check: { ok: false, errors: [error.message], nodeCount: 0 } }
+        }
+      }
+    })
+    if (plan.errors.length) return { ok: false, errors: plan.errors.map((e) => `patch.${e}`) }
+    return { ok: true, body: plan.spec, base, baseHash, ids: plan.ids }
   }
 
   /**
@@ -726,9 +802,9 @@ export class Bridge {
       return { ok: false, error: '任务做成了：先用 task_assess 评估这次的树（成本高、耗时多或容易出错的地方；没有就写 none 和理由），再结束复盘' }
     }
     // 候选版本实测设计方案 D4：本任务执行过的候选要先转正或放弃
-    const pending = (req.candidateUse?.ran ?? []).filter((c) => this.library.candidateOf(c.key) === c.hash)
+    const pending = (req.candidateUse?.ran ?? []).filter((c) => this.library.candidateOf(c.key) === c.hash && !req.keptCandidates?.has(`${c.key}@${c.hash}`))
     if (pending.length) {
-      return { ok: false, error: `本任务执行过这些候选，结束复盘前要用 capsule_candidate 按这次的实测转正或放弃：${pending.map((c) => `${c.key}@${c.hash}`).join('、')}` }
+      return { ok: false, error: `本任务执行过这些候选，结束复盘前要用 capsule_candidate 按这次的实测转正、放弃，或（改动这次没起作用时）留着：${pending.map((c) => `${c.key}@${c.hash}`).join('、')}` }
     }
     req.answered = true
     const saved = [...req.saved]
@@ -740,6 +816,16 @@ export class Bridge {
     req.closed = true
     req.closedAt = this.now()
     req.closeReason ??= `${outcome}：${reason}`
+    // §3.1：deferred 等的是结束复盘那一刻这个名字的候选（名字@哈希）；那时已经没有候选 = 只写名字，下次就重新列出
+    if (req.assessment?.review?.length) {
+      const manifest = this.library.readManifest()
+      for (const item of req.assessment.review) {
+        if (item.status === 'deferred' && item.waitingFor && !item.waitingFor.includes('@')) {
+          const cand = manifest[item.waitingFor]?.candidate
+          if (cand) item.waitingFor = `${item.waitingFor}@${cand}`
+        }
+      }
+    }
     if (req.task) this.writeHistory(req.task, { sessionId: req.sessionId, assessment: req.assessment, predecessors: req.predecessors, reflect: req })
     for (const item of req.claimReview ?? []) this.library.versions?.review(item.key, item.newHash, item.index, { status: item.status, evidence: item.evidence, by: req.taskId })
     this.executor.log(req.taskId, { event: `reflect/${outcome}`, requestId: req.requestId, saved: [...req.saved], described: req.described.map((c) => c.key), reason })
@@ -759,7 +845,11 @@ export class Bridge {
     const check = this.checkRequest(sessionId, requestId, 'reflect')
     if (check.error) return { ok: false, error: check.error }
     const { req } = check
-    const result = this.history.checkAssessment({ issues, none, review }, { taskId: req.taskId, spec: req.task?.spec ?? null, predecessors: req.predecessors })
+    const result = this.history.checkAssessment({ issues, none, review }, {
+      taskId: req.taskId, spec: req.task?.spec ?? null, predecessors: req.predecessors,
+      candidateKeys: this.candidateKeys(req), factExists: this.factExists, stillWaiting: this.stillWaiting,
+      savedCandidates: new Set(req.candidatesSaved?.keys() ?? []), candidateNodes: this.candidateNodes(req), registryHash: this.registryHash()
+    })
     const claimCheck = checkClaimReview(claims, req.versionClaims ?? [])
     const errors = [...(result.ok ? [] : result.errors), ...claimCheck.errors]
     if (errors.length) return { ok: false, errors }
@@ -788,6 +878,10 @@ export class Bridge {
       const at = ref.lastIndexOf('@')
       for (const item of versions.claimsInvolving(ref.slice(0, at), ref.slice(at + 1))) {
         if (item.claim.status !== 'open') continue
+        // 新版一侧是放弃 / 被修订掉的候选、这次只跑了旧版：它不会再跑，判断核对不了，不列（2026-11-30：
+        // 列出来让复盘以为候选"丢了"，把放弃过的版本又存回候选）。这次按哈希跑了它本身照常列
+        const outcome = versions.get(item.key, item.newHash)
+        if (item.side === 'old' && (outcome?.discarded || outcome?.revised)) continue
         const id = `${item.key}@${item.newHash}#${item.index}`
         const prev = out.get(id)
         out.set(id, { ...item, used: [...new Set([...(prev?.used ?? []), item.side])] })
@@ -1066,10 +1160,10 @@ export class Bridge {
 
   // ── 候选版本（docs/候选版本实测设计方案.md）────────────────────────────
 
-  /** 候选 key@hash 在这个任务里执行过（有带这个引用的节点退出事件） */
+  /** 候选 key@hash 在这个任务里执行过（有带这个引用的节点进入或退出事件：任务在它里面中断时只有进入事件） */
   candidateRan(task, key, hash) {
     const ref = `${key}@${hash}`
-    return Boolean(task?.events?.some((e) => e.event === 'node' && e.phase === 'exit' && e.ref === ref))
+    return Boolean(task?.events?.some((e) => e.event === 'node' && (e.phase === 'exit' || e.phase === 'enter') && e.ref === ref))
   }
 
   /**
@@ -1081,8 +1175,16 @@ export class Bridge {
     const refs = new Set()
     if (task?.spec) walkSpec(task.spec, (node) => { if (typeof node.ref === 'string') refs.add(node.ref) })
     const exits = new Map()
+    // 进入次数（2026-12-01）：任务在候选里面中断时没有退出事件，只有进入事件，也算执行过
+    const enters = new Map()
     for (const e of task?.events ?? []) {
-      if (e.event !== 'node' || e.phase !== 'exit' || typeof e.ref !== 'string') continue
+      if (e.event !== 'node' || typeof e.ref !== 'string') continue
+      if (e.phase === 'enter') {
+        refs.add(e.ref)
+        enters.set(e.ref, (enters.get(e.ref) ?? 0) + 1)
+        continue
+      }
+      if (e.phase !== 'exit') continue
       refs.add(e.ref)
       const row = exits.get(e.ref) ?? { runs: 0, successes: 0 }
       row.runs++
@@ -1100,14 +1202,34 @@ export class Bridge {
       if (!info?.candidate || seen.has(`${key}@${hash}`)) continue
       seen.add(`${key}@${hash}`)
       if (hash === info.candidate) {
-        const row = exits.get(ref)
-        if (row) out.ran.push({ key, hash, current: info.hash, ...row })
+        const row = exits.get(ref) ?? { runs: 0, successes: 0 }
+        const unfinished = Math.max(0, (enters.get(ref) ?? 0) - row.runs)
+        if (row.runs || unfinished) out.ran.push({ key, hash, current: info.hash, ...row, ...(unfinished ? { unfinished } : {}), evidence: this.candidateEvidence(task, key, hash, info.hash) })
         else out.pinnedNotRan.push({ key, hash, current: info.hash })
       } else if (hash === info.hash && !refs.has(`${key}@${info.candidate}`)) {
         out.notChosen.push({ key, hash: info.candidate, current: info.hash })
       }
     }
     return out
+  }
+
+  /**
+   * 候选这次的改动有没有起作用（候选与问题核对改进设计方案 §1.1、§2.2）。子树：改动的节点与它们的执行，
+   * 有 changes 的按改动分条；代码：整个胶囊就是改动（执行数据见 ran 行）。@returns {object|null}
+   */
+  candidateEvidence(task, key, hash, currentHash) {
+    if (!key.startsWith('trees/')) return { kind: 'code' }
+    const cand = this.library.tryGet(`${key}@${hash}`)
+    const cur = this.library.tryGet(`${key}@${currentHash}`)
+    if (!cand || !cur) return null
+    const diff = changedNodes(cur.body, cand.body)
+    const ref = `${key}@${hash}`
+    const record = this.library.versions?.get(key, hash) ?? null
+    const changes = (record?.changes ?? []).map((c) => ({
+      id: c.id, change: c.change, nodes: c.nodes, rows: nodeRuns(task, ref, c.nodes),
+      claims: (record.claims ?? []).map((cl, i) => (cl.change === c.id ? i : null)).filter((i) => i !== null)
+    }))
+    return { kind: 'trees', touched: nodeRuns(task, ref, diff.touched), removed: diff.removed, changes }
   }
 
   /** 复盘请求的"候选"一节（D4）；没有涉及候选 = 空串 */
@@ -1121,8 +1243,20 @@ export class Bridge {
     }
     const lines = ['## 候选', '']
     if (use.ran.length) {
-      lines.push('本任务执行过的候选（结束复盘前要用 `capsule_candidate` 转正或放弃；按这次的实测下结论）：')
-      for (const c of use.ran) lines.push(`- ${c.key}@${c.hash}（当前版 @${c.current}）：改动：${change(c.key, c.hash)}；这次执行 ${c.runs} 次、成功 ${c.successes} 次；当前版：${usage(`${c.key}@${c.current}`)}`)
+      lines.push('本任务执行过的候选（结束复盘前要用 `capsule_candidate` 下结论：比当前版好就转正、没变好或失败就放弃；改动这次没起作用——改动的节点一次没执行，或它的版本判断这次全部说明不了——可以留着，等以后的任务再测）：')
+      for (const c of use.ran) {
+        const keeps = this.library.versions?.get(c.key, c.hash)?.keeps?.length ?? 0
+        lines.push(`- ${c.key}@${c.hash}（当前版 @${c.current}）：改动：${change(c.key, c.hash)}；这次执行 ${c.runs} 次、成功 ${c.successes} 次${c.unfinished ? `，另有 ${c.unfinished} 次进去了、任务在它里面中断（没走完）` : ''}；当前版：${usage(`${c.key}@${c.current}`)}；已留过 ${keeps} 次（最多 ${this.candidateConfig.maxKeeps} 次）`)
+        const ev = c.evidence
+        if (ev?.kind === 'trees') {
+          if (ev.changes.length) {
+            for (const ch of ev.changes) lines.push(`  - 改动 ${ch.id}（${ch.change}）：${ch.rows.map(runsText).join('；')}${ch.claims.length ? `；对应版本判断 ${ch.claims.map((i) => `[${i}]`).join('')}` : ''}`)
+          } else if (ev.touched.length) {
+            lines.push(`  - 改动的节点这次的执行：${ev.touched.map(runsText).join('；')}`)
+          }
+          if (ev.removed.length) lines.push(`  - 候选里删掉的节点：${ev.removed.join('、')}`)
+        }
+      }
       lines.push('')
     }
     if (use.pinnedNotRan.length) {
@@ -1169,7 +1303,7 @@ export class Bridge {
     const check = this.checkRequest(sessionId, requestId, 'reflect')
     if (check.error) return { ok: false, error: check.error }
     const { req } = check
-    if (action !== 'promote' && action !== 'discard') return { ok: false, error: 'action must be "promote" or "discard"' }
+    if (action !== 'promote' && action !== 'discard' && action !== 'keep') return { ok: false, error: 'action must be "promote", "discard" or "keep"' }
     const why = typeof reason === 'string' ? reason.trim() : ''
     if (!why) return { ok: false, error: 'reason is required: what this task\'s run showed' }
     const key = typeof ref === 'string' ? ref.replace(/@.*$/, '') : ''
@@ -1186,10 +1320,45 @@ export class Bridge {
       this.executor.log(req.taskId, { event: 'capsule/candidate', requestId, ref: `${key}@${hash}`, action, reason: why })
       return { ok: true, key, hash, action, current: `${key}@${promoted.hash}`, parent: `${key}@${promoted.parent}`, ...(pinnedOld.length ? { pinnedOld } : {}) }
     }
+    if (action === 'keep') return this.keepCandidate(req, key, hash, info, why, at)
     this.library.clearCandidate(key)
     this.library.versions.mark(key, hash, { discarded: { at, by: req.taskId, reason: why } })
     this.executor.log(req.taskId, { event: 'capsule/candidate', requestId, ref: `${key}@${hash}`, action, reason: why })
     return { ok: true, key, hash, action, current: `${key}@${info.hash}` }
+  }
+
+  /**
+   * capsule_candidate keep（候选与问题核对改进设计方案 §1.2）：改动这次没起作用 → 候选留着、不下结论。
+   * 条件（满足一条）：改动的节点一次都没执行；或它的版本判断这次在 task_assess 里全部核为 open。最多留 maxKeeps 次。
+   */
+  keepCandidate(req, key, hash, info, why, at) {
+    const ran = (req.candidateUse?.ran ?? []).find((c) => c.key === key && c.hash === hash)
+    if (!ran) return { ok: false, error: `${key}@${hash} did not run in this task: there is nothing to decide (a candidate that did not run stays as it is)` }
+    const record = this.library.versions?.get(key, hash) ?? {}
+    const keeps = record.keeps ?? []
+    const max = this.candidateConfig.maxKeeps
+    if (keeps.length >= max) return { ok: false, error: `${key}@${hash} has already been kept ${keeps.length} times (max ${max}): promote or discard it now` }
+    const ev = ran.evidence
+    const rows = ev?.kind === 'trees' ? (ev.changes.length ? ev.changes.flatMap((c) => c.rows) : ev.touched) : null
+    const neverRan = Boolean(rows?.length) && rows.every((r) => r.runs === 0 && !r.unfinished)
+    const claims = record.claims ?? []
+    const reviewed = new Map((req.claimReview ?? []).filter((r) => r.key === key && r.newHash === hash).map((r) => [r.index, r.status]))
+    const allOpen = claims.length > 0 && claims.every((_, i) => reviewed.get(i) === 'open')
+    if (!neverRan && !allOpen) {
+      const missing = claims.map((_, i) => i).filter((i) => reviewed.get(i) !== 'open')
+      return {
+        ok: false,
+        error: `keep needs evidence that the change did not take effect this time: either the changed nodes never ran (${rows ? rows.map(runsText).join('; ') : 'a code candidate always runs as a whole'}), ` +
+          (claims.length
+            ? `or every version claim of ${key}@${hash} is reviewed "open" in task_assess first (not yet open: ${missing.map((i) => `[${i}]`).join('')}). `
+            : `or it has version claims reviewed "open" (it has none). `) +
+          'Otherwise promote (better than the current version) or discard (not better / failed).'
+      }
+    }
+    this.library.versions.mark(key, hash, { keeps: [...keeps, { at, by: req.taskId, reason: why }] })
+    ;(req.keptCandidates ??= new Set()).add(`${key}@${hash}`)
+    this.executor.log(req.taskId, { event: 'capsule/candidate', requestId: req.requestId, ref: `${key}@${hash}`, action: 'keep', reason: why })
+    return { ok: true, key, hash, action: 'keep', current: `${key}@${info.hash}`, kept: keeps.length + 1, maxKeeps: max }
   }
 
   /** 陆地寻路方案 Q22：训练器写的逐 tick 移动记录（<runtime>/training/motion/<taskId>.json）；没有 runtime 目录 → null */
@@ -1238,6 +1407,12 @@ export class Bridge {
   noteFactWrite(requestId) {
     const req = this.requests.get(requestId)
     if (req?.type === 'reflect') req.factWrites = (req.factWrites ?? 0) + 1
+  }
+
+  /** 离线运行代码工具设计方案 §3.4：这个请求的回合里调了一次 run_code（PTC 预设的会话） */
+  noteCodeRun(requestId) {
+    const req = this.requests.get(requestId)
+    if (req) req.codeRuns = (req.codeRuns ?? 0) + 1
   }
 
   /** E6：任务各请求上的查源码次数、复盘写的事实条数 */
@@ -1474,9 +1649,99 @@ export class Bridge {
     return { ok: true, taskId: req.taskId, requestId, version: result.version, ids: result.ids, ...this.submissionWarnings(req, result.ids, code) }
   }
 
+  /**
+   * 复盘请求的"以往任务里待验证的问题"：参考过的任务的问题 + 挂在这次执行过的胶囊上的，按"胶囊 + 子树节点"归组，
+   * 列前 capsuleIssuesMax 组（2026-11-30：同一处的问题各次复盘重复记下，按条列会把老的设想挤到后页）
+   */
+  renderReviewQueue(req) {
+    const { records, extra } = this.history.reviewQueue(req.taskId, req.predecessors, { stillWaiting: this.stillWaiting, registryHash: this.registryHash() })
+    const page = this.history.config.capsuleIssuesMax
+    const groups = groupByNode(extra)
+    return renderOpenIssues(records, { groups: groups.slice(0, page), totalGroups: groups.length, total: extra.length, page })
+  }
+
+  /**
+   * 命令表的指纹（2026-11-30）：命令名、说明、参数。有设想的问题核为 blocked 时记下它；以后命令表变了（加了命令、
+   * 改了说明），这些问题重新列出——缺的能力可能已经有了。没有命令表 = null（不记、不比）
+   */
+  registryHash() {
+    if (!this.registry?.list) return null
+    if (this._registryHash) return this._registryHash
+    const rows = this.registry.list().map((c) => `${c.name}|${c.description ?? ''}|${JSON.stringify(c.params ?? {})}`).sort()
+    this._registryHash = crypto.createHash('sha256').update(rows.join('\n')).digest('hex').slice(0, 12)
+    return this._registryHash
+  }
+
+  /** 此刻有候选的胶囊名（库里的 + 本次复盘存下的）：deferred 只能等它们（§3.1） */
+  candidateKeys(req) {
+    const keys = new Set(Object.entries(this.library.readManifest()).filter(([, info]) => info.candidate && !info.retired).map(([key]) => key))
+    for (const key of req?.candidatesSaved?.keys() ?? []) keys.add(key)
+    return keys
+  }
+
+  /**
+   * 此刻每个子树候选相对当前版改动的节点（2026-11-30）：deferred 只能等改同一处的候选、"做进了候选"要改到问题所在的节点。
+   * 代码候选不列（整段代码就是改动，问题也没有节点）。@returns {Map<string, string[]>}
+   */
+  candidateNodes(req) {
+    const out = new Map()
+    const manifest = this.library.readManifest()
+    for (const key of this.candidateKeys(req)) {
+      if (!key.startsWith('trees/')) continue
+      const info = manifest[key]
+      const cand = info?.candidate && this.library.tryGet(`${key}@${info.candidate}`)
+      const cur = info?.hash && this.library.tryGet(`${key}@${info.hash}`)
+      if (!cand || !cur) continue
+      const diff = changedNodes(cur.body, cand.body)
+      out.set(key, [...diff.touched, ...diff.removed])
+    }
+    return out
+  }
+
+  /**
+   * deferred 的问题还在不在等（§3.1）：等的候选（名字@哈希）仍是那个名字的候选、且 since 之后没被留过 → 还在等。
+   * 只有名字（结束复盘时已经没有候选）→ 不等了。箭头函数：传给 TaskHistory 时 this 不丢
+   */
+  stillWaiting = (waitingFor, since) => {
+    const at = String(waitingFor ?? '').lastIndexOf('@')
+    if (at < 0) return false
+    const key = waitingFor.slice(0, at)
+    const hash = waitingFor.slice(at + 1)
+    if (this.library.readManifest()[key]?.candidate !== hash) return false
+    return !(this.library.versions?.get(key, hash)?.keeps ?? []).some((k) => k.at > since)
+  }
+
+  /** bt_inspect what=issues（2026-11-30）：挂在这次执行过的胶囊上的待核对问题，按节点组，从第 offset 组起一页 */
+  issuesPage(req, args) {
+    if (!this.history) return { ok: false, error: '没有启用任务历史' }
+    const { extra } = this.history.reviewQueue(req.taskId, req.predecessors, { stillWaiting: this.stillWaiting, registryHash: this.registryHash() })
+    const all = groupByNode(extra)
+    const page = this.history.config.capsuleIssuesMax
+    const offset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 0
+    const groups = all.slice(offset, offset + page).map((g) => ({
+      group: g.group, capsule: g.capsule, ...(g.node ? { node: g.node } : {}),
+      issues: g.items.map((item) => {
+        const opens = (item.issue.reviews ?? []).filter((r) => r.status === 'open').length
+        return {
+          record: item.taskId, issue: item.issue.index, version: item.capsule,
+          where: item.issue.where, kind: item.issue.kind, problem: item.issue.problem, evidence: item.issue.evidence,
+          ...(item.issue.idea ? { idea: item.issue.idea } : {}), ...(opens ? { reviewedOpen: opens } : {}),
+          ...(item.issue.status === 'deferred' ? { waitedFor: item.issue.waitingFor ?? null } : {}),
+          ...(item.issue.status === 'blocked' ? { blockedBefore: true } : {}), at: item.at
+        }
+      })
+    }))
+    const next = offset + page < all.length ? offset + page : null
+    return { ok: true, what: 'issues', value: { totalGroups: all.length, total: extra.length, offset, groups, ...(next !== null ? { next } : {}) } }
+  }
+
   /** bt_inspect（P2 §4.4）：当前任务；复盘回合里看复盘请求持有的那个已结束的任务（P4 §2.4）。 */
   async inspect(args, { sessionId = null } = {}) {
     const req = this.reflectRequestFor(sessionId)
+    if (args?.what === 'issues') {
+      if (!req) return { ok: false, error: 'issues 只在复盘回合可看（挂在这次执行过的胶囊上的待核对问题）' }
+      return this.issuesPage(req, args)
+    }
     // E3：本任务的规划 / 展开 / 修复回合查过的源码，只在复盘回合
     if (args?.what === 'sources') {
       if (!req) return { ok: false, error: 'sources 只在复盘回合可看（规划 / 展开 / 修复回合查过的源码，就在你自己的对话里）' }
@@ -1856,14 +2121,22 @@ export function shapeOf(value, depth = 0, { maxDepth = MAX_SHAPE_DEPTH, maxField
 }
 
 /** 复盘请求里"和参考过的同类任务比"一段（任务历史方案 H12）：只列数字，不下结论。 */
-function renderCompare(profile, records) {
+export function renderCompare(profile, records) {
   if (records.length === 0) return '（没有：这次规划 / 展开 / 修补时没有用 task_get 参考过以往任务）'
   const sec = (ms) => (Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)} s` : '?')
   const row = (label, m) => `${label}：mod 调用 ${m?.modCalls ?? '?'} 次，执行 ${sec(m?.execMs)}，回合 ${m?.turns ?? '?'}` +
     `；规划 ${sec(m?.planMs)}，执行中等 LLM ${sec(m?.waitMs)}，复盘 ${m?.reflectMs === 'now' ? '（进行中）' : sec(m?.reflectMs)}` +
     `，token ${m?.tokens?.total ?? '?'}${m?.reflectTokens?.total ? `（复盘另 ${m.reflectTokens.total}）` : ''}`
+  // 调用胶囊时传的参数（候选评估证据补充 E3）：版本和参数并排看。这次没调胶囊、以往也没调的就不写这一行
+  const mine = callLines(profile)
+  const callRow = (calls) => (calls === null ? '  调用：（这条记录没有记参数）' : `  调用：${calls.join('；')}`)
   const lines = [row('这次', profile ? { ...profile, reflectMs: 'now' } : null)]
-  for (const rec of records) lines.push(`${row(rec.taskId, rec.metrics)}（${rec.outcome}；${rec.goal}）`)
+  if (mine?.length) lines.push(callRow(mine))
+  for (const rec of records) {
+    lines.push(`${row(rec.taskId, rec.metrics)}（${rec.outcome}；${rec.goal}）`)
+    const theirs = callLines(rec.profile)
+    if (theirs?.length || (theirs === null && mine?.length)) lines.push(callRow(theirs))
+  }
   return lines.join('\n')
 }
 
@@ -1874,10 +2147,81 @@ function renderVersionClaims(items) {
   for (const item of items) {
     const better = item.claim.better === 'new' ? `新版 @${item.newHash} 更好` : `旧版 @${item.oldHash} 更好`
     const used = item.used.map((side) => (side === 'new' ? `新版 @${item.newHash}` : `旧版 @${item.oldHash}`)).join('、')
-    lines.push(`${item.key}@${item.newHash}（替换了 @${item.oldHash}）[${item.index}] ${better}：${item.claim.when}（${item.claim.basis === 'measured' ? `实测：${item.claim.evidence ?? ''}` : '推测'}）；这次用到的是${used}`)
+    lines.push(`${item.key}@${item.newHash}（替换了 @${item.oldHash}）[${item.index}]${item.claim.change ? `（改动 ${item.claim.change}）` : ''} ${better}：${item.claim.when}（${item.claim.basis === 'measured' ? `实测：${item.claim.evidence ?? ''}` : '推测'}）；这次用到的是${used}`)
   }
   return lines.join('\n')
 }
+
+/** 只因孩子列表变了才算改动的字段（候选与问题核对改进设计方案 §1.1） */
+const STRUCTURAL_FIELDS = new Set(['children', 'child', 'until', 'expect'])
+/** 只是说明文字的字段：改了不影响执行，不算改动（2026-11-30：候选改了几个节点的 name，根节点被当成改动、"下面失败 27 次"） */
+const DESCRIPTIVE_FIELDS = new Set(['name'])
+
+/**
+ * 候选子树相对当前版改动的节点（§1.1）。touched = 新增的 + 真改了字段的（只因孩子增删才"改动"的祖先不算）；
+ * removed = 候选里没有了的；all = diffSpecs 列出的全部 id；consequence = 只因孩子增删才算改动的祖先。
+ */
+export function changedNodes(currentBody, candidateBody) {
+  const raw = diffSpecs(currentBody, candidateBody)
+  const behavioral = (c) => Object.keys(c.fields).some((k) => !DESCRIPTIVE_FIELDS.has(k))
+  const d = { ...raw, changed: raw.changed.filter(behavioral) }
+  const addRemove = [...d.added, ...d.removed].map((n) => n.id)
+  const consequence = d.changed
+    .filter((c) => Object.keys(c.fields).filter((k) => !DESCRIPTIVE_FIELDS.has(k)).every((k) => STRUCTURAL_FIELDS.has(k)) && addRemove.some((id) => id.startsWith(`${c.id}.`)))
+    .map((c) => c.id)
+  const touched = [...d.added.map((n) => n.id), ...d.changed.map((c) => c.id).filter((id) => !consequence.includes(id))]
+  return { touched, removed: d.removed.map((n) => n.id), all: [...d.added, ...d.changed, ...d.removed].map((n) => n.id), consequence }
+}
+
+/**
+ * changes 的节点核对（§2.1）：每个列出的节点要改动过（自己或下面的节点在差异里）；差异里每个节点要被某处改动覆盖
+ * （等于列出的节点、在它下面，或只因孩子增删才改动的祖先）。@returns {string[]} 错误
+ */
+export function checkChangeNodes(changes, diff) {
+  const errors = []
+  const under = (id, top) => id === top || id.startsWith(`${top}.`)
+  const listed = changes.flatMap((c) => c.nodes.map((node) => ({ id: c.id, node })))
+  for (const { id, node } of listed) {
+    if (!diff.all.some((d) => under(d, node))) errors.push(`versionNote.changes ${id} 列的节点 ${node} 相对旧版没有改动（它和它下面的节点都没变）`)
+  }
+  const uncovered = diff.all.filter((d) => !listed.some(({ node }) => under(d, node) || (diff.consequence.includes(d) && node.startsWith(`${d}.`))))
+  if (uncovered.length) errors.push(`这些节点相对旧版改动了，但没写进任何一处改动的 nodes：${uncovered.join('、')}（每处改动要覆盖它改的节点，免得以后分不清是哪一处的效果）`)
+  return errors
+}
+
+/**
+ * 候选的节点这次的执行（§1.1）：找 ref = 候选引用的 use 节点，数 "<use>/<节点>" 的退出、成功 / 失败。
+ * 只数这个节点自己的结果：它下面的条件判否、选择器换分支是正常的控制流，不算失败（2026-11-30 去掉"下面的节点失败 N 次"）。
+ * type = 节点类型（条件节点的失败就是判否）。
+ */
+export function nodeRuns(task, ref, nodes) {
+  const events = (task?.events ?? []).filter((e) => e.event === 'node' && (e.phase === 'exit' || e.phase === 'enter') && typeof e.id === 'string')
+  // 用到这个胶囊的节点：进入或退出时带着这个引用（任务在子树里中断时只有进入事件，2026-12-01）
+  const uses = [...new Set(events.filter((e) => e.ref === ref).map((e) => e.id))]
+  return nodes.map((node) => {
+    const row = { node, type: null, runs: 0, successes: 0, failures: 0 }
+    let entered = 0
+    for (const use of uses) {
+      const id = `${use}/${node}`
+      for (const e of events) {
+        if (e.id !== id) continue
+        row.type ??= e.type ?? null
+        if (e.phase === 'enter') {
+          entered++
+          continue
+        }
+        row.runs++
+        if (e.status === 'SUCCESS') row.successes++
+        else if (e.status === 'FAILURE') row.failures++
+      }
+    }
+    // 进去了、没有退出：任务在这个节点里面中断
+    if (entered > row.runs) row.unfinished = entered - row.runs
+    return row
+  })
+}
+
+const runsText = (r) => `${r.node} 执行 ${r.runs} 次${r.runs ? (r.type === 'Condition' ? `（判真 ${r.successes} / 判否 ${r.failures}）` : `（成功 ${r.successes} / 失败 ${r.failures}）`) : ''}${r.unfinished ? `，另有 ${r.unfinished} 次进去了、任务在里面中断` : ''}`
 
 /** task_assess 的 claims：只能核对复盘请求里列出的判断。@returns {{ items, errors }} */
 function checkClaimReview(claims, open) {
@@ -1914,17 +2258,32 @@ function renderLlmLine(usage, profile) {
  * 复盘请求里"前驱的待验证问题"一段（H7）。
  * 以往复盘已经核为 open 过的，标出次数（2026-11-29）：skills/review.md 要求这种问题这次落地成候选、或给出设想行不通的证据。
  */
-export function renderOpenIssues(records) {
-  if (records.length === 0) return '（没有：这次规划 / 展开 / 修补时没有用 task_get 参考过以往任务，或参考的任务没有待验证的问题）'
-  const lines = ['（`task_assess` 的 review 里每条写 { record: "<任务 id>", issue: <方括号里的序号>, status, evidence }）']
+export function renderOpenIssues(records, capsuleIssues = null) {
+  const extra = capsuleIssues?.total ? capsuleIssues : null
+  if (records.length === 0 && !extra) return '（没有：这次规划 / 展开 / 修补时没有用 task_get 参考过以往任务、参考的任务没有待验证的问题，这次执行过的胶囊上也没有挂着待核对的问题）'
+  const lines = ['（`task_assess` 的 review 里每条写 { record: "<任务 id>", issue: <方括号里的序号>, status, evidence }；按节点归组的，一组也可以写 { group: "<组名>", status, evidence } 一次核对整组）']
+  const issueLine = (issue, via = null) => {
+    const opens = (issue.reviews ?? []).filter((r) => r.status === 'open').length
+    const back = issue.status === 'deferred' ? `（等的候选 ${issue.waitingFor ?? '?'} 已有结论，重新列出）`
+      : issue.status === 'blocked' ? '（核为 blocked 之后命令表有变化——加了命令或改了说明——重新列出）' : ''
+    const mark = `${back}${opens ? `（以往复盘已核为 open ${opens} 次）` : ''}`
+    const at = via ? `（挂在 ${via.capsule}${via.node ? ` 的 ${via.node}` : ''}）` : issue.node ? `（子树里的 ${issue.node}）` : ''
+    return `  [${issue.index}]${mark} ${issue.where}${at}（${issue.kind}）：${issue.problem}；证据：${issue.evidence}${issue.idea ? `；当时的设想：${issue.idea}` : ''}`
+  }
+  if (records.length) lines.push('**这次参考过的任务**：')
   for (const rec of records) {
     lines.push(`${rec.taskId}（${rec.goal}）`)
-    for (const issue of rec.issues) {
-      const opens = (issue.reviews ?? []).filter((r) => r.status === 'open').length
-      const mark = opens ? `（以往复盘已核为 open ${opens} 次）` : ''
-      lines.push(`  [${issue.index}]${mark} ${issue.where}（${issue.kind}）：${issue.problem}；证据：${issue.evidence}${issue.idea ? `；当时的设想：${issue.idea}` : ''}`)
+    for (const issue of rec.issues) lines.push(issueLine(issue))
+    if (rec.omitted) lines.push(`  （另有 ${rec.omitted} 条待验证的没列：挂在这次没执行到的胶囊上、在等某个候选的结论，或没有设想、已被以往复盘多次核为 open。这次不用核对，task_get 里照样看得到）`)
+  }
+  if (extra) {
+    const shown = extra.groups.length
+    const rest = extra.totalGroups - shown
+    lines.push(`**挂在这次执行过的胶囊上的**（不论这次参考没参考那个任务；按"胶囊 + 子树里的节点"归组，同一处的问题在一组：共 ${extra.totalGroups} 组 / ${extra.total} 条，有设想的组在前、再按组里最新一条的时间从新到旧，列了 ${shown} 组${rest > 0 ? `，其余 ${rest} 组用 \`bt_inspect({ what: "issues", offset: ${shown} })\` 翻看，每页 ${extra.page} 组，同样可以核对` : ''}）：`)
+    for (const g of extra.groups) {
+      lines.push(`组 ${g.group}（${g.items.length} 条${g.node ? '' : '，没有节点信息'}）：`)
+      for (const item of g.items) lines.push(`${issueLine(item.issue, { capsule: item.capsule }).replace(/^ {2}\[/, `  ${item.taskId} [`)}`)
     }
-    if (rec.omitted) lines.push(`  （另有 ${rec.omitted} 条待验证的没列：挂在这次没执行到的胶囊上，或已被以往复盘多次核为 open。这次不用核对，task_get 里照样看得到）`)
   }
   return lines.join('\n')
 }

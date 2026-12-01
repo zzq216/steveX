@@ -53,7 +53,8 @@ function label(node) {
         ? `cond ${node.ref}${node.read?.length ? ` read=${node.read.join(',')}` : ''} ${brief(node.params)}`
         : `cond ${node.cmd} ${brief(node.params)}`
     case 'Action': return `act ${node.cmd} ${brief(node.params)}${writes(node)}`
-    case 'Steps': return `steps${name} (${node.do.length} 步: ${node.do.map(([cmd]) => cmd).join(', ')})`.slice(0, 160)
+    // wait 带上时长（毫秒数或 $引用）：只写 "wait" 会被读成"没给毫秒"（2026-12-01 三次路线题复盘都这样误判过）
+    case 'Steps': return `steps${name} (${node.do.length} 步: ${node.do.map(([cmd, arg]) => (cmd === 'wait' && arg !== undefined ? `wait ${arg}` : cmd)).join(', ')})`.slice(0, 200)
     case 'Compute': return `compute ${node.ref}${name} ${brief(node.params)}${writes(node)}`
     case 'SubTree': return `use ${node.ref}${name} ${brief(node.params)}`
     case 'PendingExpansion': return `expand "${node.goal}"`

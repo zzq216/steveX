@@ -28,7 +28,9 @@ export function registerBuiltinConditions(registry) {
 
   cond({
     name: 'blackboard/compare',
-    description: '黑板值比较：key 对应的值 op value（key 不存在 = 不成立）。列表 / 字符串可以用 key.length 比长度',
+    // 2026-11-30：value 写 "$另一个键" 就是两个黑板值比较（Condition 节点先解析 $ 引用）——复盘以为没有这个能力，
+    // 设想"合并读"时卡在"上一轮写的值没法清掉"；用它比较序号就能分出是不是这一轮写的
+    description: '黑板值比较：key 对应的值 op value（key 不存在 = 不成立）。value 可以写 "$另一个键"，比较两个黑板值（引用的键不存在 = 不成立），例如 { key: "walk.next.idx", op: "==", value: "$walk.idx" } 判断"这个值是不是这一轮写的"。列表 / 字符串可以用 key.length 比长度。黑板上的键不能删除；要区分新旧，就和写入时的序号 / 轮次一起写、用 compare 比',
     params: {
       key: { type: 'string', required: true },
       op: { type: 'string', required: true, enum: Object.keys(OPS) },
@@ -42,7 +44,7 @@ export function registerBuiltinConditions(registry) {
 
   cond({
     name: 'blackboard/has',
-    description: '黑板上有 key',
+    description: '黑板上有 key（写进去以后一直在，不会因为循环进入下一轮而消失；要判断"这一轮写过没有"用 blackboard/compare 比较写入时一起记下的序号）',
     params: { key: { type: 'string', required: true } },
     test: (_s, p, ctx) => lookup(ctx.blackboard, p.key).found
   })

@@ -54,6 +54,9 @@ const IN_REVIEW = {
   mod_query: ' In a review the task has ended and the live state has moved on; look at the state the task saw: bt_inspect { what: "snapshot", name: "before@<node>" / "after@<node>" } (names are in the review directory) or the blackboard.'
 }
 
+/** DSH 的 PTC 传输工具名（呈现模式 ptc 时模型唯一能直接调的工具；离线运行代码工具设计方案） */
+const RUN_CODE = 'run_code'
+
 /** 训练器发到控制台会话的通知的消息来源（T13 N2） */
 const TRAIN_SOURCE_KIND = 'stevex-train'
 
@@ -94,7 +97,7 @@ const USAGE = [
   '/bt train book [runs=…] [seed=…] [books=k|a-b] [pages=k|a-b] [edits=k|a-b]  书与笔训练场（没有工作站）：物品栏里有 1–3 本写了字的书与笔（放在随机格子，当前选中的快捷栏格也随机），把指定的页改成指定的文字或清空，没提到的页保持原样；books 是本数（缺省 1-3），pages 是每本开局几页（缺省 1-6），edits 是每本改几页（缺省 1-3，页号最大到开局页数 + 2）',
   '/bt train sign [runs=…] [seed=…] [kind=text|color|wax] [edits=k|a-b]  告示牌训练场：正前方一块立着的告示牌，三种题型各考一件事——text 逐行改写或清空正面文字（不发物品），color 用染料把正面文字改成指定颜色（发 32–64 个目标颜色的染料），wax 用蜜脾给告示牌涂蜡（发 32–64 个蜜脾）；开局每行一半概率有字、颜色随机，手上是空的；kind 固定题型（缺省每轮三种随机），edits 是 text 题改几行（缺省 1-3，不能和 kind=color / wax 一起写）',
   '/bt train bow [runs=…] [seed=…] [targets=k|a-b] [dist=a-b] [weapon=bow|crossbow|trident|fishing_rod|any]  弓箭训练场：站在射击平台上，前方 48 格见方的空场地里有 1–4 个标靶，每个指定一个面，用一支箭、一把三叉戟或一次抛竿命中它的中点（弓要拉满）；发一把弓或弩和与标靶数相同的箭，或者与标靶数相同的三叉戟，或者一根钓竿（抛竿次数等于标靶数），开局手上是空的；targets 是标靶数（缺省 1-4），dist 是眼睛到标靶的距离（缺省 8-40，钓竿缺省 3-10、最多 16），weapon 是武器（缺省 bow，any 每轮在弓、弩、三叉戟里随机，不抽钓竿）；任务中看不到落点，每一箭的结果在复盘里给出',
-  '/bt train route [runs=…] [seed=…] [ground=flat|synthetic|terrain|any] [memory=prefill|none|any] [size=k|a-b] [points=k|a-b] [edge=k|a-b] [dist=a-b] [offset=k|a-b]  陆地寻路·路线题：按顺序经过几个中间点，最后走到终点；地形是平地（缺省）、模拟起伏或复制来的真实世界，size 是场地边长（区块，2–4，缺省 4 即 64 × 64 格，和寻路题统一），points 是中间点数（缺省 2-4），edge 是放在场地最外一圈的中间点数（缺省 0-2），dist 是起终点的直线距离（缺省 24-56），offset 是本轮场地在 x、z 方向各自随机偏移的格数（0–16，缺省 0-16，0 = 固定位置）；冒险模式、什么都不发，要求全程不掉血（掉血另外记录）；memory=prefill 时开局把场地写进记忆（缺省），none 只清不填；用时从开始移动算起，复盘里给轨迹、受伤和参照用时',
+  '/bt train route [runs=…] [seed=…] [ground=flat|synthetic|terrain|any] [memory=prefill|none|any] [size=k|a-b] [points=k|a-b] [turn=k] [edge=k|a-b] [width=w] [offLimit=d] [dist=a-b] [offset=k|a-b]  陆地寻路·路线题：沿给定的折线路线走到终点，离当前段不能超过走廊半宽（偏离过不算做对，超过上限本轮结束）；地形是平地（缺省）、模拟起伏或复制来的真实世界，size 是场地边长（区块，2–4，缺省 4 即 64 × 64 格，和寻路题统一）；起终点按 dist（直线距离，缺省 24-56）抽；平地在场地里随机撒 points 个路线点（缺省 2-6，段数 = 点数 + 1）按顺序连成折线，其中 edge 个在场地最外一圈（缺省 0-2），turn 是可选的转角上限（度，缺省不限）；起伏地形和真实世界的路线由最短路化简而来；width 是走廊半宽（缺省 0.5 格），offLimit 是偏离上限（缺省 2 格），offset 是本轮场地在 x、z 方向各自随机偏移的格数（0–16，缺省 0-16，0 = 固定位置）；冒险模式、什么都不发，要求全程不掉血（掉血另外记录）；memory=prefill 时开局把场地写进记忆（缺省），none 只清不填；用时从开始移动算起，复盘里给轨迹、受伤和参照用时',
   '/bt train goal [runs=…] [seed=…] [ground=synthetic|terrain|any] [memory=prefill|none|any] [size=k|a-b] [dist=a-b] [offset=k|a-b]  陆地寻路·寻路题：只给起点和终点，尽快走到；地形是模拟起伏（缺省）或真实世界；场地（size 缺省 4，64 × 64 格）、dist（缺省 24-56）、offset 和其余同路线题',
   '/bt train mount [runs=…] [seed=…] [group=horse|donkey|camel|llama|nautilus] [animal=<动物>] [task=equip|unequip] [item=<物品>] [total=k|a-b] [move=k|a-b]  坐骑训练场：正前方一只已驯服、不会动的动物（马、僵尸马、驴、骡、骆驼、骆驼尸壳、羊驼、行商羊驼、鹦鹉螺、僵尸鹦鹉螺），给它装上或卸下鞍 / 马铠 / 地毯 / 鹦鹉螺铠，驴骡羊驼另要往它的箱子里放、取恰好 move 个物品；group 固定组（缺省 5 组等概率），animal 固定动物，task 固定装上 / 卸下，item / total / move 只用于驴、羊驼组',
   '/bt train status | stop    训练进度与累计结果 / 中止当前轮并停止后续轮次',
@@ -188,6 +191,8 @@ function setupPlanner(ctx, config, runtime) {
     executor, library, sandbox, prompts, registry,
     reflect: config.reflect,
     candidates: config.candidates,
+    // 出处检查（候选与问题核对改进设计方案 §3.2）：evidence 里的事实名要在事实库里
+    factExists: (name) => Boolean(runtime.facts?.store?.get(name)),
     stats: runtime.stats,
     history: runtime.history,
     // 任务历史的回合数与 token（H1）：本任务的规划、展开、修补请求绑定过的回合，按 DSH 的会话事件算
@@ -254,9 +259,35 @@ function setupPlanner(ctx, config, runtime) {
     }
     return agent.options?.model ? agent.options : null
   }
+  /**
+   * DSH 的预设注册表（2026-11-30）：会话控制器建会话时用 setup 回调把预设的插件挂到这个 agent 上
+   * （agentPresets.mount），meta.agentPreset 只是标签。不挂，会话就既没有 steveX 人设、也没有 PTC 呈现——
+   * 此前插件开的会话（训练每一轮、复盘、快树反思）一直是这样。不在 inject 里（同 agentDefaultModel），经 reflect 不严格地取
+   */
+  const presetRegistry = () => {
+    try {
+      return ctx.reflect?.get?.('agentPresets') ?? null
+    } catch {
+      return null
+    }
+  }
   /** 新建一个根会话（快树反思批次、训练的每一轮），返回会话 id。selection 缺省 = DSH 默认模型。 */
   async function createSession({ selection = defaultModel(), fast = false } = {}) {
     const sessionId = `session-${randomUUID()}`
+    // 离线运行代码工具设计方案 §3.4：训练的任务会话、复盘会话可以换成 PTC 预设（codePreset）；快树会话不变
+    const wanted = fast ? config.fast.sessionPreset : (config.planner.codePreset ?? config.fast.sessionPreset)
+    let agentPreset = wanted
+    let setup = null
+    const presets = presetRegistry()
+    if (presets?.resolve && presets?.mount) {
+      try {
+        agentPreset = (await presets.resolve(wanted)).id
+        setup = async (agentCtx) => { await presets.mount(agentCtx, agentPreset) }
+      } catch (e) {
+        // 预设不存在 / 坏了：照旧只写标签（会话用 DSH 缺省组合），并告警——否则训练会静默地跑在别的组合上
+        logger?.warn?.(`[bt] agent preset "${wanted}" cannot be mounted (${e?.message ?? e}); the session starts without it`)
+      }
+    }
     // agent/created 在 create 返回之前就发出：快树会话先登记，监听器据此给它快树会话的可见名单
     if (fast) creatingFast.add(sessionId)
     try {
@@ -264,7 +295,8 @@ function setupPlanner(ctx, config, runtime) {
       const handle = await ctx.agents.create({
         sessionId,
         ...(model ? { agentOptions: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } } : {}),
-        meta: { cwd: steveXRoot, agentPreset: config.fast.sessionPreset }
+        meta: { cwd: steveXRoot, agentPreset },
+        ...(setup ? { setup } : {})
       })
       return handle.agent.id
     } finally {
@@ -405,6 +437,13 @@ function setupPlanner(ctx, config, runtime) {
     }
     if (FAST_ONLY_TOOLS.includes(exec.name)) return `steveX: ${exec.name} is only for fast-tree reflection sessions`
     const turn = turnTools.get(sessionId)
+    // 离线运行代码工具设计方案 §3.4：run_code 是 DSH 的 PTC 传输工具（只在 PTC 预设的会话里有），放行；
+    // 程序里调的工具是子调用，带着同一个 agent 照样经过这里、按回合名单检查。绑定了请求的回合记一次（训练记录 codeRuns）
+    if (exec.name === RUN_CODE) {
+      const requestId = turn ? bridge.turns.get(`${sessionId}#${turn.turn}`) : null
+      if (requestId) bridge.noteCodeRun(requestId)
+      return undefined
+    }
     if (REFLECT_ONLY_TOOLS.includes(exec.name) && !turn?.allowed.has(exec.name)) return `steveX: ${exec.name} is only for answering a task review (reflect) request`
     if (CURATE_ONLY_TOOLS.includes(exec.name) && !turn?.allowed.has(exec.name)) return `steveX: ${exec.name} is only for answering a capsule library curation request (/bt curate)`
     if (REVIEW_OR_CURATE_TOOLS.includes(exec.name) && !turn?.allowed.has(exec.name)) return `steveX: ${exec.name} is only for answering a task review (reflect) or capsule library curation (/bt curate) request`

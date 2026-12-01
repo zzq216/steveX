@@ -7,11 +7,41 @@
 #   3. agent 插件的工具守卫：不在名单里的调用一律拒绝（管"调得动"，兜住 restrict 漏掉的）
 # 预设只对新建的会话生效：已有会话保存的是它创建时的预设（如 standard），请新建会话。
 
-# 新会话默认用 steveX 预设
+# 新会话默认用 steveX（PTC）预设（2026-11-30 用户要求；原来是 stevex）。快树反思会话由插件指定 fast.sessionPreset，不受影响
 - id: agent-preset-registry
   name: '@deepseek-ai/dsh-agent-preset-registry'
   config:
-    default: stevex
+    default: stevex-code
+
+# 离线运行代码工具设计方案 §3.3：steveX 会话的沙箱缺省只读。DSH base 层缺省是 workspace-write，
+# 它在 Windows 上要给 steveX 目录加写权限（SetNamedSecurityInfoW），本机被拒（Win32 错误 5）→ run_code 起不来、
+# 转而请求免沙箱执行；训练里没人批准会卡住。只读模式不给工作区加任何权限。steveX 的预设没有 shell / 文件写入工具，
+# 只读只影响 run_code；PTC 程序本来就不该写文件。
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: read-only
+    workspaceRoot: !!js process.cwd()
+
+# 离线运行代码工具设计方案 §3.3：审批一律自动拒绝，不弹给人。PTC 程序碰到权限拒绝时，模型会请求"免沙箱执行"
+#（danger-full-access）绕过去；训练里没人批准会卡住，批准了也是放弃一层防护。steveX 的两个插件都不用审批，
+# 预设里也没有需要审批的工具（shell / 文件写入），所以只挡住这类提权请求；被拒后模型拿到拒绝结果，照常往下走。
+- id: approval
+  name: '@deepseek-ai/dsh-user-approval'
+  config:
+    policy: never
+
+# 离线运行代码工具设计方案 §3.3：PTC 工作进程经启动器以 Node 权限模型运行——只读 PTC 运行时自己的包目录，
+# 不能写文件、不能开子进程 / worker（DSH 的沙箱只管写，不管读）。只有 PTC 预设（stevex-code）的会话会用到。
+# 启动器路径要是绝对路径：start-dsh.bat 在 steveX 根目录启动 DSH，按当前目录拼。
+- id: ptc-runtime
+  name: '@deepseek-ai/dsh-ptc-runtime-node'
+  config:
+    executionMode: per-call
+    launch:
+      kind: node-script
+      executable: node
+      bootstrapPath: !!js process.cwd() + '/scripts/ptc-node-permission.mjs'
 
 - insert:
     - id: preset-stevex
@@ -53,6 +83,52 @@
                   headChars: 4096
                   tailChars: 1024
 
+    # 离线运行代码工具设计方案：同 steveX 预设，另把工具呈现改成 PTC——模型只能直接调 run_code，
+    # 其它工具都在 TypeScript 程序里调。stevex-agent 的 planner.codePreset 设成 stevex-code 时，
+    # 训练每一轮的任务会话、复盘会话用它；不设就没有会话用它
+    - id: preset-stevex-code
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: stevex-code
+        name: steveX（PTC）
+        description: Minecraft agent：同 steveX，工具在 run_code 程序里调，程序可以做计算；读不了本机文件
+        order: 1
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                你是 steveX，一个在真实 Minecraft 客户端里行动的 agent，由 {{model}} 模型驱动。
+                你不是编程助手：不读写本机文件、不运行系统命令、不委派子 agent；
+                run_code 的程序只用来计算和调用工具，对游戏世界的一切作用都写成行为树交给执行器。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-presentation
+            name: '@deepseek-ai/dsh-agent-tool-presentation'
+            config:
+              mode: ptc
+
     - id: stevex-router
       name: '@stevex/dsh-router'
       config:
@@ -87,3 +163,6 @@
           extraTools:
             - ask_user_question
             - todo_write
+          # 离线运行代码工具设计方案：训练每一轮的任务会话、复盘会话用 PTC 预设（run_code）。
+          # 2026-11-30 安全验证 6 项通过后打开；出问题删掉这一行（或写 null）、重启，立即恢复原样
+          codePreset: stevex-code

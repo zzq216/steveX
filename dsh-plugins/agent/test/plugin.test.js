@@ -39,6 +39,8 @@ function fakeContext() {
       /** 同 DSH：agent/created 在 create 返回之前发出 */
       async create(options) {
         const agent = fakeAgent(options.sessionId)
+        // 同 DSH：setup 在发布之前用 agent 的作用域上下文跑（预设在这里挂上）
+        if (options.setup) await options.setup({ agentCtxOf: options.sessionId }, agent)
         agents.set(agent.id, agent)
         ctx.agents.created.push(options)
         await emit('agent/created', { agent })
@@ -127,6 +129,51 @@ test('/bt run：树不合法时返回逐条错误', () => {
   dispose()
 })
 
+test('离线运行代码工具设计方案 §3.4：codePreset 只换插件开的非快树会话（复盘、训练每一轮）的预设；不在请求回合的 run_code 放行不计数；配置校验', async () => {
+  const coded = loadPlugin({ planner: { codePreset: 'stevex-code' } })
+  await coded.ctx.stevexBt.bridge.openReviewSession('console')
+  await coded.ctx.stevexBt.fastBridge.openSession()
+  assert.deepEqual(coded.ctx.agents.created.map((o) => o.meta.agentPreset), ['stevex-code', 'stevex'], '复盘会话用 PTC 预设，快树会话不变')
+  const agent = fakeAgent('s9')
+  coded.agents.set('s9', agent)
+  await coded.emit('agent/created', { agent })
+  assert.equal(coded.guardReason('run_code', agent), undefined)
+  assert.equal([...coded.ctx.stevexBt.bridge.requests.values()].some((r) => r.codeRuns), false, '不在请求回合不计数')
+  assert.match(coded.guardReason('read', agent), /not available in a steveX session/, '程序里调 DSH 内置工具（读文件等）照旧被会话名单拒绝')
+  coded.dispose()
+
+  const plain = loadPlugin()
+  await plain.ctx.stevexBt.bridge.openReviewSession('console')
+  assert.equal(plain.ctx.agents.created[0].meta.agentPreset, 'stevex', '没给 codePreset：保持现状')
+  assert.equal(plain.ctx.agents.created[0].setup, undefined, '没有预设注册表（测试 / 旧版 DSH）：只写标签')
+  plain.dispose()
+
+  // 2026-11-30：有预设注册表时经 setup 把预设挂到会话上（DSH 会话控制器同样做法）；meta.agentPreset 只是标签
+  const mounted = []
+  const registry = {
+    async resolve(id) { if (id === 'missing') throw new Error('Unknown agent preset: missing'); return { id } },
+    async mount(agentCtx, id) { mounted.push([agentCtx.agentCtxOf, id]) }
+  }
+  const warns = []
+  const withRegistry = loadPlugin({ planner: { codePreset: 'stevex-code' }, logger: { info() {}, warn: (m) => warns.push(m) } })
+  withRegistry.ctx.reflect = { get: (name) => (name === 'agentPresets' ? registry : undefined) }
+  const reviewId = await withRegistry.ctx.stevexBt.bridge.openReviewSession('console')
+  const fastId = await withRegistry.ctx.stevexBt.fastBridge.openSession()
+  assert.deepEqual(mounted, [[reviewId, 'stevex-code'], [fastId, 'stevex']], '复盘会话挂 PTC 预设，快树会话挂 stevex')
+  withRegistry.dispose()
+  const broken = loadPlugin({ planner: { codePreset: 'missing' }, logger: { info() {}, warn: (m) => warns.push(m) } })
+  broken.ctx.reflect = { get: (name) => (name === 'agentPresets' ? registry : undefined) }
+  await broken.ctx.stevexBt.bridge.openReviewSession('console')
+  assert.equal(broken.ctx.agents.created[0].setup, undefined, '预设不存在：照旧只写标签')
+  assert.match(warns.join('\n'), /agent preset "missing" cannot be mounted/, '并告警')
+  broken.dispose()
+
+  const { normalizeConfig } = await import('../src/config.js')
+  assert.equal(normalizeConfig({ logger: null }).planner.codePreset, null)
+  assert.throws(() => normalizeConfig({ logger: null, planner: { codePreset: '' } }), /codePreset/)
+  assert.throws(() => normalizeConfig({ logger: null, planner: { codePreset: 3 } }), /codePreset/)
+})
+
 function loadPlugin(extra = {}) {
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stevex-bt-'))
   const fake = fakeContext()
@@ -195,6 +242,9 @@ test('P1 适配层：/bt task → followup → 回合绑定（守卫按请求放
   assert.match(guardReason('json_query', agent), /bt_inspect \{ what: "blackboard"/)
   assert.doesNotMatch(guardReason('json_query', agent), /Put the same params into the tree/)
   assert.match(guardReason('mod_query', agent), /what: "snapshot"/)
+  // 离线运行代码工具设计方案 §3.4：run_code 放行（它只在 PTC 预设的会话里存在），在请求回合里按请求计数
+  assert.equal(guardReason('run_code', agent), undefined)
+  assert.equal(bridge.requests.get('cR').codeRuns, 1, '复盘回合里调一次 run_code 记在请求上')
   bridge.turns.delete('s1#7')
   bridge.requests.delete('cR')
 

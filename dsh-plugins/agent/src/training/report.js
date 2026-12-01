@@ -229,6 +229,8 @@ function landKey(r, by) {
   if (by === 'memory') return LAND_MEMORY_NAMES[r.memory] ?? r.memory ?? null
   if (by === 'dist') return typeof r.dist === 'number' ? distBand(r.dist, LAND_DIST_BANDS) : null
   if (by === 'points') return Array.isArray(r.points) ? `${r.points.length} 个点` : null
+  // 第七稿（Q15）：路线题按走廊半宽分组
+  if (by === 'width') return r.type === 'route' && typeof r.width === 'number' ? `宽 ${r.width}` : null
   // 第四稿 Q20：边缘点数。第四稿之前的路线题没有这个字段，那时中间点都离边缘 ≥ 2 格，算 0 个
   if (by === 'edge') return r.type === 'route' ? `${(r.edgePoints ?? []).length} 个靠边` : null
   return LAND_GROUND_NAMES[r.ground] ?? r.ground ?? null
@@ -257,7 +259,11 @@ function summarizeLand(picked, by) {
       aborted: count('aborted'),
       fell: list.filter((r) => r.doomed === 'fell').length,
       died: list.filter((r) => r.doomed === 'died').length,
-      skipped: list.filter((r) => (r.faults ?? []).includes('skipped')).length,
+      // 第七稿（Q15）：路线题偏离过的轮次、偏离超出上限提前结束的轮次、偏离次数和最远距离的中位数
+      offRuns: list.filter((r) => (r.faults ?? []).includes('offroute')).length,
+      offrouteEnd: list.filter((r) => r.doomed === 'offroute').length,
+      medianOffCount: median(list.filter((r) => r.type === 'route').map((r) => r.route?.off?.count).filter((n) => Number.isInteger(n))),
+      medianOffMax: medianFloat(list.filter((r) => r.type === 'route').map((r) => r.route?.off?.max).filter(Number.isFinite)),
       hurtRuns: list.filter((r) => r.hurt).length,
       hurtSuccess: success.filter((r) => r.hurt).length,
       medianDamage: medianFloat(list.map((r) => r.damage).filter(Number.isFinite)),
@@ -265,7 +271,8 @@ function summarizeLand(picked, by) {
       medianRatio: medianFloat(success.map((r) => r.ratio).filter(Number.isFinite)),
       medianThinkMs: median(list.map((r) => r.thinkMs).filter(Number.isFinite)),
       medianTaskMs: median(list.map((r) => r.taskMs).filter(Number.isFinite)),
-      medianTokens: median(tokens)
+      medianTokens: median(tokens),
+      medianCodeRuns: median(list.map((r) => r.codeRuns).filter((n) => Number.isInteger(n)))
     }
   }
   const groups = new Map()
@@ -274,20 +281,21 @@ function summarizeLand(picked, by) {
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(r)
   }
-  const order = by === 'dist' ? LAND_DIST_BANDS.map(([, , label]) => label) : by === 'ground' || !['memory', 'dist', 'points', 'edge'].includes(by) ? Object.values(LAND_GROUND_NAMES) : null
+  const order = by === 'dist' ? LAND_DIST_BANDS.map(([, , label]) => label) : by === 'ground' || !['memory', 'dist', 'points', 'edge', 'width'].includes(by) ? Object.values(LAND_GROUND_NAMES) : null
   const rows = [...groups].map(([key, list]) => ({ key, ...group(list) }))
     .sort((a, b) => (order ? order.indexOf(a.key) - order.indexOf(b.key) : a.key.localeCompare(b.key)))
-  return { rows, total: { key: '（合计）', ...group(picked) }, by, lander: true, router: picked.some((r) => r.type === 'route') }
+  // 离线运行代码工具设计方案 §3.4：有轮次用过 run_code 才显示这一列
+  return { rows, total: { key: '（合计）', ...group(picked) }, by, lander: true, router: picked.some((r) => r.type === 'route'), coder: picked.some((r) => r.codeRuns > 0) }
 }
 
-/** 陆地寻路的表（Q15）：到达率、提前结束、受伤、用时（tick）、用时 ÷ 参照用时、开始移动前的时间 */
-function formatLand({ rows, total, by, router }) {
-  const head = [{ memory: '记忆', dist: '距离', points: '中间点', edge: '边缘点' }[by] ?? '地形', '轮数', '到达率', '虚报', '失败', '超时', '中止', '掉出场地', '死亡',
-    ...(router ? ['跳过点'] : []), '受伤轮次', '到达但受伤', '掉血中位', '用时中位(tick)', '用时/参照中位', '开始移动前中位', '任务中位', 'token中位']
+/** 陆地寻路的表（Q15）：成功率（路线题 = 到达且全程没偏离）、提前结束、偏离（路线题）、受伤、用时（tick）、用时 ÷ 参照用时、开始移动前的时间 */
+function formatLand({ rows, total, by, router, coder }) {
+  const head = [{ memory: '记忆', dist: '距离', points: '路线点', edge: '边缘点', width: '走廊半宽' }[by] ?? '地形', '轮数', '成功率', '虚报', '失败', '超时', '中止', '掉出场地', '死亡',
+    ...(router ? ['偏离过', '偏离超上限', '偏离次数中位', '最远偏离中位'] : []), '受伤轮次', '到达但受伤', '掉血中位', '用时中位(tick)', '用时/参照中位', '开始移动前中位', '任务中位', 'token中位', ...(coder ? ['run_code中位'] : [])]
   const ratio = (v) => (Number.isFinite(v) ? v.toFixed(2) : '-')
   const line = (r) => [r.key, r.runs, pct(r.success, r.runs), r.falseSuccess, r.failed, r.timeout, r.aborted, r.fell, r.died,
-    ...(router ? [r.skipped] : []), pct(r.hurtRuns, r.runs), r.hurtSuccess, Number.isFinite(r.medianDamage) ? r.medianDamage.toFixed(1) : '-',
-    r.medianMoveTicks ?? '-', ratio(r.medianRatio), secs(r.medianThinkMs), secs(r.medianTaskMs), r.medianTokens ?? '-'].join('\t')
+    ...(router ? [r.offRuns, r.offrouteEnd, r.medianOffCount ?? '-', Number.isFinite(r.medianOffMax) ? r.medianOffMax.toFixed(2) : '-'] : []), pct(r.hurtRuns, r.runs), r.hurtSuccess, Number.isFinite(r.medianDamage) ? r.medianDamage.toFixed(1) : '-',
+    r.medianMoveTicks ?? '-', ratio(r.medianRatio), secs(r.medianThinkMs), secs(r.medianTaskMs), r.medianTokens ?? '-', ...(coder ? [r.medianCodeRuns ?? '-'] : [])].join('\t')
   return [head.join('\t'), ...rows.map(line), line(total)].join('\n')
 }
 
@@ -444,10 +452,10 @@ function portionsKey(r) {
 
 const BY_LABEL = { target: '目标', shape: '形状', portions: 'n/m', task: '取放/关系', chest: '箱子', stack: '堆叠上限', fill: '每格数量', targets: '目标数', materials: '材料种数', styles: '样式数', yield: '每次产出', family: '材料家族', station: '炉子', band: '燃料档', kind: '物品类别', slot: '目标档', enchantment: '目标附魔', effect: '目标效果', level: '底座等级', payment: '付款物品', item: '物品', second: '第二件', tasks: '题数', pattern: '纹饰样式', material: '纹饰材料', group: '组', animal: '动物', banners: '底色种数', color: '颜色', ops: '步数', scale: '开局缩放等级', spare: '余量', ingredient: '材料', bottle: '瓶子', cells: '配方格数', k: '交易笔数', profession: '职业', chain: '串联', curses: '诅咒', hand: '书在不在手上', edits: '改几行', dist: '距离', weapon: '武器' }
 
-export function formatSummary({ split = null, rows, total, by = 'target', crossbowOnly = false, tridentOnly = false, rodOnly = false, station = false, multi = false, storage = false, cutter = false, cooker = false, enchanter = false, beaconer = false, anviler = false, smither = false, mounter = false, loomer = false, charter = false, brewer = false, crafterer = false, trader = false, grinder = false, booker = false, signer = false, bower = false, bowDist = false, historyCols = false, lander = false, router = false }) {
+export function formatSummary({ split = null, rows, total, by = 'target', crossbowOnly = false, tridentOnly = false, rodOnly = false, station = false, multi = false, storage = false, cutter = false, cooker = false, enchanter = false, beaconer = false, anviler = false, smither = false, mounter = false, loomer = false, charter = false, brewer = false, crafterer = false, trader = false, grinder = false, booker = false, signer = false, bower = false, bowDist = false, historyCols = false, lander = false, router = false, coder = false }) {
   if (split) return split.map(({ title, summary }) => `${title}\n${formatSummary(summary)}`).join('\n\n')
   if (total.runs === 0) return '没有训练记录'
-  if (lander) return formatLand({ rows, total, by, router })
+  if (lander) return formatLand({ rows, total, by, router, coder })
   if (bowDist) return formatBowDist({ rows, total })
   if (bower) return formatBow({ rows, total, by, historyCols, crossbowOnly, tridentOnly, rodOnly })
   if (signer) return formatSign({ rows, total, by, historyCols })

@@ -71,7 +71,7 @@ test('sampler: 2×2 candidates, reproducible seeds, fixed target, craftable resu
 test('parseTrainArgs', () => {
   const none = { kind: null, rel: null, chest: null, stack: null, fill: null, types: null, targets: null, materials: null, slots: null, styles: null, bypass: null, material: null,
     station: null, raw: null, fuel: null, rawSlots: null, fuelSlots: null, input: null, fuelItem: null, bookshelves: null, xpLevel: null,
-    effect: null, amplifier: null, primary: null, level: null, payment: null, count: null, task: null, second: null, enchants: null, curses: null, tasks: null, base: null, pattern: null, group: null, animal: null, total: null, move: null, banners: null, spare: null, itemPatterns: null, banner: null, ops: null, scale: null, maps: null, copies: null, bottles: null, extra: null, profession: null, books: null, pages: null, edits: null, dist: null, weapon: null, ground: null, memory: null, size: null, points: null, edge: null, offset: null }
+    effect: null, amplifier: null, primary: null, level: null, payment: null, count: null, task: null, second: null, enchants: null, curses: null, tasks: null, base: null, pattern: null, group: null, animal: null, total: null, move: null, banners: null, spare: null, itemPatterns: null, banner: null, ops: null, scale: null, maps: null, copies: null, bottles: null, extra: null, profession: null, books: null, pages: null, edits: null, dist: null, weapon: null, ground: null, memory: null, size: null, points: null, edge: null, offset: null, turn: null, width: null, offLimit: null }
   assert.deepEqual(parseTrainArgs(['craft2x2', 'item=stick', 'runs=5', 'seed=7']), { ok: true, arena: 'craft2x2', item: 'stick', runs: 5, seed: 7, portions: null, crafts: null, ...none })
   assert.deepEqual(parseTrainArgs(['craft2x2']), { ok: true, arena: 'craft2x2', item: null, runs: 1, seed: null, portions: null, crafts: null, ...none })
   assert.deepEqual(parseTrainArgs(['craft2x2', 'n=2-5', 'm=1']), { ok: true, arena: 'craft2x2', item: null, runs: 1, seed: null, portions: '2-5', crafts: '1', ...none })
@@ -344,6 +344,7 @@ test('trainer: a successful run records timing, nodes, capsules, turns and token
   assert.deepEqual(record.capsules, ['code/craft.inventory@abc'])
   assert.equal(record.treeVersions, 2)
   assert.equal(record.planAttempts, 1)
+  assert.equal(record.codeRuns, 0, '离线运行代码工具设计方案：没调过 run_code 记 0')
   assert.equal(record.turns, 1)
   assert.deepEqual(record.tokens, { input: 100, output: 20, total: 120 })
   assert.equal(record.usedChatSend, false)
@@ -2448,7 +2449,7 @@ test('anvil options: task, second, enchants, curses and xpLevel; rename has no s
 
   const none = { kind: null, rel: null, chest: null, stack: null, fill: null, types: null, targets: null, materials: null, slots: null, styles: null, bypass: null, material: null,
     station: null, raw: null, fuel: null, rawSlots: null, fuelSlots: null, input: null, fuelItem: null, bookshelves: null, xpLevel: null,
-    effect: null, amplifier: null, primary: null, level: null, payment: null, count: null, task: null, second: null, enchants: null, curses: null, tasks: null, base: null, pattern: null, group: null, animal: null, total: null, move: null, banners: null, spare: null, itemPatterns: null, banner: null, ops: null, scale: null, maps: null, copies: null, bottles: null, extra: null, profession: null, books: null, pages: null, edits: null, dist: null, weapon: null, ground: null, memory: null, size: null, points: null, edge: null, offset: null }
+    effect: null, amplifier: null, primary: null, level: null, payment: null, count: null, task: null, second: null, enchants: null, curses: null, tasks: null, base: null, pattern: null, group: null, animal: null, total: null, move: null, banners: null, spare: null, itemPatterns: null, banner: null, ops: null, scale: null, maps: null, copies: null, bottles: null, extra: null, profession: null, books: null, pages: null, edits: null, dist: null, weapon: null, ground: null, memory: null, size: null, points: null, edge: null, offset: null, turn: null, width: null, offLimit: null }
   assert.deepEqual(parseTrainArgs(['anvil', 'task=merge', 'second=same', 'item=bow', 'enchants=1-2', 'curses=1', 'xpLevel=50']),
     { ok: true, arena: 'anvil', item: 'bow', runs: 1, seed: null, portions: null, crafts: null, ...none, task: 'merge', second: 'same', enchants: '1-2', curses: '1', xpLevel: 50 })
   assert.match(parseTrainArgs(['anvil', 'task=repair']).error, /task 只能是 merge \/ rename \/ both/)
@@ -5776,32 +5777,43 @@ function gridFromHeights(heights, w, oy = 100, { hazard = () => false, clear = (
 }
 const fieldOf = (w, bottom = 100, [ox, oz] = [0, 0]) => ({ x0: LAND_ORIGIN_T[0] + ox, z0: LAND_ORIGIN_T[2] + oz, x1: LAND_ORIGIN_T[0] + ox + w - 1, z1: LAND_ORIGIN_T[2] + oz + w - 1, width: w, bottom, fellY: bottom - 2 })
 
-test('land options (§5.2): defaults per type, ground checks per type, size 2–4, points 1–8, dist up to 88; config validation; parseTrainArgs takes the new flags', () => {
+test('land options (§5.2): defaults per type, ground checks per type, size 2–4, points 1–10, dist up to 88; route turn / width / offLimit (第七稿); config validation; parseTrainArgs takes the new flags', () => {
   const cfg = normalizeConfig({}).training.arenas
   assert.equal(cfg.route.type, 'route')
   assert.deepEqual(cfg.route.origin, LAND_ORIGIN_T)
   const r = land.landOptions('route', {}, cfg.route)
-  assert.deepEqual([r.ground, r.grounds, r.memory, r.size.flat, r.points, r.dist.flat], ['flat', ['flat'], 'prefill', { lo: 4, hi: 4 }, { lo: 2, hi: 4 }, { lo: 24, hi: 56 }], '两个题型的场地统一：64 × 64、起终点 24-56（2026-11-29）')
+  assert.deepEqual([r.ground, r.grounds, r.memory, r.size.flat, r.points, r.dist.flat], ['flat', ['flat'], 'prefill', { lo: 4, hi: 4 }, { lo: 2, hi: 6 }, { lo: 24, hi: 56 }], '两个题型的场地统一：64 × 64、起终点 24-56（2026-11-29）')
+  assert.deepEqual([r.leg, r.turn, r.width, r.offLimit], [undefined, null, 0.5, 2], '第七稿的缺省值（§5.2）：没有 leg，turn 不限')
+  assert.equal(land.landOptions('route', { turn: '90' }, cfg.route).turn, 90)
   const g = land.landOptions('goal', {}, cfg.goal)
   assert.deepEqual([g.ground, g.size.synthetic, g.dist.synthetic, g.relief.synthetic], ['synthetic', { lo: 4, hi: 4 }, { lo: 24, hi: 56 }, { lo: 4, hi: 12 }])
-  assert.equal(g.points, undefined)
+  assert.deepEqual([g.points, g.leg, g.width], [undefined, undefined, undefined])
   const any = land.landOptions('goal', { ground: 'any', memory: 'any' }, cfg.goal)
   assert.deepEqual(any.grounds, ['synthetic', 'terrain'])
   assert.deepEqual(any.relief.terrain, { lo: 4, hi: 24 })
   assert.throws(() => land.landOptions('goal', { ground: 'flat' }, cfg.goal), /寻路题的 ground 只能是 synthetic \/ terrain/)
   assert.throws(() => land.landOptions('route', { size: '5' }, cfg.route), /size 要写 k 或 a-b（2–4/)
-  assert.throws(() => land.landOptions('route', { points: '9' }, cfg.route), /points 要写 k 或 a-b（1–8/)
+  assert.throws(() => land.landOptions('route', { points: '11' }, cfg.route), /points 要写 k 或 a-b（1–10/)
   assert.throws(() => land.landOptions('route', { dist: '10-90' }, cfg.route), /dist 要写 a-b（2–88/)
+  assert.throws(() => land.landOptions('route', { turn: '0-90' }, cfg.route), /turn 要写 0–180 的整数/)
+  assert.throws(() => land.landOptions('route', { turn: '200' }, cfg.route), /turn 要写 0–180 的整数/)
+  assert.throws(() => land.landOptions('route', { width: '0.2' }, cfg.route), /width 要写 0\.3–3 的数/)
+  assert.throws(() => land.landOptions('route', { width: '1', offLimit: '1' }, cfg.route), /offLimit（1）要大于 width（1）/)
+  assert.equal(land.landOptions('route', { width: '0.75', offLimit: '1.5' }, cfg.route).width, 0.75)
   // 场地配置可以按地形分开写 size / dist
   const split = land.landOptions('goal', { ground: 'any' }, { ...cfg.goal, size: { synthetic: 3, terrain: '2-4' }, dist: { synthetic: '20-30', terrain: '30-60' } })
   assert.deepEqual([split.size.synthetic, split.size.terrain, split.dist.terrain], [{ lo: 3, hi: 3 }, { lo: 2, hi: 4 }, { lo: 30, hi: 60 }])
   assert.throws(() => normalizeConfig({ training: { arenas: { goal: { type: 'goal', ground: 'flat' } } } }), /training\.arenas\.goal\..*ground/)
   assert.throws(() => normalizeConfig({ training: { arenas: { route: { type: 'route', maxWater: 2 } } } }), /maxWater/)
-  const args = parseTrainArgs(['route', 'ground=synthetic', 'memory=none', 'size=2-3', 'points=3', 'dist=20-80'])
+  assert.throws(() => normalizeConfig({ training: { arenas: { route: { type: 'route', width: 2, offLimit: 1 } } } }), /offLimit/)
+  const args = parseTrainArgs(['route', 'ground=synthetic', 'memory=none', 'size=2-3', 'points=3', 'dist=20-80', 'turn=90', 'width=1', 'offLimit=3'])
   assert.equal(args.ok, true, args.error)
-  assert.deepEqual([args.ground, args.memory, args.size, args.points, args.dist], ['synthetic', 'none', '2-3', '3', '20-80'])
+  assert.deepEqual([args.ground, args.memory, args.size, args.points, args.dist, args.turn, args.width, args.offLimit], ['synthetic', 'none', '2-3', '3', '20-80', '90', '1', '3'])
+  assert.equal(parseTrainArgs(['route', 'leg=9-13']).ok, false, '第七稿改版：没有 leg 了')
+  assert.equal(parseTrainArgs(['route', 'turn=0-90']).ok, false)
   assert.equal(parseTrainArgs(['route', 'ground=water']).ok, false)
   assert.equal(parseTrainArgs(['route', 'memory=all']).ok, false)
+  assert.equal(parseTrainArgs(['route', 'width=wide']).ok, false)
   // dist 放宽到 88 之后，弓箭题照样按自己的上限 60 查
   assert.throws(() => bowModule.bowOptions({ dist: '8-70' }, {}), /dist 要写 a-b（2–60/)
 })
@@ -5867,46 +5879,107 @@ test('land walkability (Q5, F1, F2): step up 0.5, jump up 1 with headroom, not 1
   assert.equal(land.referenceTicks(28.06), 100)
 })
 
-test('land sampling (Q4, Q5, Q6): route points ≥ 4 apart and ≥ 2 from the edge, legs all walkable, dist in range, reference = joined legs; start yaw not facing the first stop; reproducible', () => {
-  const w = 32
+/** 路线题的顶点（起点、路线点、终点） */
+const vertsOf = (t) => [t.start, ...t.points, t.goal]
+const headingDeg = (a, b) => (Math.atan2(b[2] - a[2], b[0] - a[0]) * 180) / Math.PI
+const turnDeg = (a, b, c) => Math.abs((((headingDeg(b, c) - headingDeg(a, b)) % 360) + 540) % 360 - 180)
+
+test('land route sampling on flat ground (第七稿 Q4): start and goal within dist, n scattered points joined in order, n + 1 legs, turns ≤ turn when given, vertices ≥ 2 from the edge and ≥ 3 apart, reference = route length; start yaw not facing the first leg; reproducible', () => {
+  const w = 64
   const graph = land.buildGraph(gridFromHeights(new Array(w * w).fill(0), w), fieldOf(w))
-  for (let seed = 1; seed <= 20; seed++) {
-    const t = land.sampleOnGraph(graph, rngOf(seed), { type: 'route', dist: { lo: 12, hi: 28 }, points: { lo: 2, hi: 4 } })
+  const opts = { points: { lo: 2, hi: 6 }, dist: { lo: 24, hi: 56 } }
+  let sharp = 0
+  for (let seed = 1; seed <= 30; seed++) {
+    const t = land.sampleFlatRoute(graph, rngOf(seed), opts)
     assert.ok(t, `seed ${seed}`)
-    assert.ok(t.points.length >= 2 && t.points.length <= 4)
-    const all = [t.start, ...t.points, t.goal]
-    for (const p of all) {
+    assert.ok(t.points.length >= 2 && t.points.length <= 6)
+    const v = vertsOf(t)
+    assert.equal(t.legs.length, v.length - 1)
+    for (const p of v) {
       assert.ok(p[0] - 10496 >= 2 && p[0] - 10496 < w - 2 && p[2] - 9984 >= 2 && p[2] - 9984 < w - 2, JSON.stringify(p))
       assert.equal(p[1], 101)
       assert.equal(p[0] % 1, 0.5)
     }
-    for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) if (!(i === 0 && j === all.length - 1)) assert.ok(Math.hypot(all[i][0] - all[j][0], all[i][2] - all[j][2]) >= 4)
-    assert.ok(t.dist >= 12 && t.dist <= 28)
-    const legs = all.slice(1).reduce((s, p, i) => s + Math.max(Math.abs(p[0] - all[i][0]), Math.abs(p[2] - all[i][2])) + (Math.SQRT2 - 1) * Math.min(Math.abs(p[0] - all[i][0]), Math.abs(p[2] - all[i][2])), 0)
-    assert.ok(Math.abs(t.reference.length - legs) < 0.02, `${t.reference.length} vs ${legs}`)
+    for (let i = 1; i < v.length; i++) {
+      const L = Math.hypot(v[i][0] - v[i - 1][0], v[i][2] - v[i - 1][2])
+      assert.ok(L >= 3, `seed ${seed} leg ${i}: ${L}`)
+      assert.ok(Math.abs(t.legs[i - 1].length - L) < 0.01)
+      if (i > 1) {
+        const tu = turnDeg(v[i - 2], v[i - 1], v[i])
+        if (tu > 120) sharp++
+        assert.equal(t.legs[i - 1].turn, Math.round(tu))
+      } else assert.equal(t.legs[0].turn, null)
+    }
+    const d = Math.hypot(t.goal[0] - t.start[0], t.goal[2] - t.start[2])
+    assert.ok(d >= 24 && d <= 56, `seed ${seed} dist ${d}`)
+    const length = t.legs.reduce((s, l) => s + l.length, 0)
+    assert.ok(Math.abs(t.reference.length - length) < 0.02)
     assert.equal(t.reference.ticks, land.referenceTicks(t.reference.length))
-    const toward = land.yawToward(t.start, t.points[0])
+    assert.deepEqual(t.reference.path, v, '路线题的参照路线就是路线本身')
+    assert.deepEqual(t.edgePoints, [])
+    const toward = land.yawToward(t.start, v[1])
     assert.ok(Math.abs((((t.yaw - toward) % 360) + 540) % 360 - 180) >= 45)
+    assert.deepEqual(land.sampleFlatRoute(graph, rngOf(seed), opts), t)
   }
-  const g = land.sampleOnGraph(graph, rngOf(3), { type: 'goal', dist: { lo: 20, hi: 30 } })
+  assert.ok(sharp > 0, '不限转角时会出现急转弯')
+  // 转角上限：6 个点、上限 90° 也出得来，所有转角 ≤ 90°
+  for (let seed = 1; seed <= 10; seed++) {
+    const t = land.sampleFlatRoute(graph, rngOf(seed), { points: { lo: 6, hi: 6 }, dist: { lo: 24, hi: 56 }, turn: 90 })
+    assert.ok(t, `turn seed ${seed}`)
+    const v = vertsOf(t)
+    for (let i = 2; i < v.length; i++) assert.ok(turnDeg(v[i - 2], v[i - 1], v[i]) <= 90 + 1e-9, `turn seed ${seed}`)
+  }
+  // 寻路题照旧：只有起点终点，参照路线是最短路
+  const g = land.sampleOnGraph(graph, rngOf(3), { dist: { lo: 20, hi: 30 } })
   assert.deepEqual(g.points, [])
-  assert.deepEqual(land.sampleOnGraph(graph, rngOf(3), { type: 'goal', dist: { lo: 20, hi: 30 } }), g)
-  // 出不了题：距离要求比场地还大
-  assert.equal(land.sampleOnGraph(graph, rngOf(3), { type: 'goal', dist: { lo: 60, hi: 80 } }), null)
+  assert.deepEqual(land.sampleOnGraph(graph, rngOf(3), { dist: { lo: 20, hi: 30 } }), g)
+  assert.equal(land.sampleOnGraph(graph, rngOf(3), { dist: { lo: 95, hi: 99 } }), null)
 })
 
-test('land offset and edge points (第四稿 Q19, Q20): offset 0–16 per axis, reproducible, drawn last; edge = min(drawn, n) points on the outermost ring, the rest ≥ 2 from the edge; edge 0 samples exactly as before', () => {
+test('land route on rough ground (第七稿 Q4): the shortest path is simplified into a polyline whose corridor has no steps, hazards or field edge; a straight flat path is one segment', () => {
+  const w = 32
+  const flat = land.buildGraph(gridFromHeights(new Array(w * w).fill(0), w), fieldOf(w))
+  const top = (g, x, z) => g.top[z * w + x]
+  const path = land.shortestPath(flat, top(flat, 4, 4), top(flat, 20, 12)).path
+  assert.deepEqual(land.simplifyPath(flat, path, 0.5), [path[0], path.at(-1)], '平地上直接一段')
+  // 中间一格是仙人掌：走廊碰到它的段不行
+  const haz = land.buildGraph(gridFromHeights(new Array(w * w).fill(0), w, 100, { hazard: (i) => i === 8 * w + 12 }), fieldOf(w))
+  assert.equal(land.corridorOk(haz, top(haz, 4, 8), top(haz, 20, 8), 0.5), false)
+  const around = land.shortestPath(haz, top(haz, 4, 8), top(haz, 20, 8)).path
+  const verts = land.simplifyPath(haz, around, 0.5)
+  assert.ok(verts && verts.length >= 3, 'goes around the hazard')
+  for (let i = 1; i < verts.length; i++) assert.equal(land.corridorOk(haz, verts[i - 1], verts[i], 0.5), true)
+  // 一道 1 格的坎（x = 16 起高 1 格）：垂直穿过可以（中心线跳上去，两侧和中心同高）；贴着坎走时，走廊一侧伸到坎上就不行
+  const h = new Array(w * w).fill(0)
+  for (let z = 0; z < w; z++) for (let x = 16; x < w; x++) h[z * w + x] = 1
+  const step = land.buildGraph(gridFromHeights(h, w), fieldOf(w))
+  assert.equal(land.corridorOk(step, top(step, 4, 8), top(step, 24, 8), 0.5), true)
+  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 0.5), true, '半宽 0.5：走廊就是第 15 列，边缘压在坎的边界上不算')
+  assert.equal(land.corridorOk(step, top(step, 15, 2), top(step, 15, 20), 1), false, '半宽 1：走廊一侧伸到坎上')
+  // 起伏地形：出得了题，沿折线每段的走廊都合格
+  for (let seed = 1; seed <= 6; seed++) {
+    const s = land.syntheticHeights(seed, 64, { lo: 4, hi: 8 }, { lo: 1, hi: 2 })
+    const g = land.buildGraph(gridFromHeights(s.heights, 64), fieldOf(64))
+    const t = land.sampleTerrainRoute(g, rngOf(seed), { dist: { lo: 24, hi: 56 }, width: 0.5 })
+    assert.ok(t, `seed ${seed}`)
+    assert.equal(t.legs.length, t.points.length + 1)
+    const ids = vertsOf(t).map((p) => g.top[(p[2] - 0.5 - 9984) * 64 + (p[0] - 0.5 - 10496)])
+    for (let i = 1; i < ids.length; i++) assert.equal(land.corridorOk(g, ids[i - 1], ids[i], 0.5), true, `seed ${seed} leg ${i}`)
+  }
+})
+
+test('land offset and edge points (第四稿 Q19, Q20；第七稿改为路线点): offset 0–16 per axis, reproducible, drawn last; edge = min(drawn, n) route points on the outermost ring, the rest ≥ 2 from the edge; edge 0 samples exactly as before', () => {
   const cfg = normalizeConfig({}).training.arenas
   const r = land.landOptions('route', {}, cfg.route)
   assert.deepEqual([r.edge, r.offset], [{ lo: 0, hi: 2 }, { lo: 0, hi: 16 }])
   const g = land.landOptions('goal', {}, cfg.goal)
   assert.deepEqual([g.edge, g.offset], [undefined, { lo: 0, hi: 16 }])
-  assert.throws(() => land.landOptions('route', { edge: '9' }, cfg.route), /edge 要写 k 或 a-b（0–8/)
+  assert.throws(() => land.landOptions('route', { edge: '11' }, cfg.route), /edge 要写 k 或 a-b（0–10/)
   assert.throws(() => land.landOptions('route', { offset: '0-17' }, cfg.route), /offset 要写 k 或 a-b（0–16/)
   const args = parseTrainArgs(['route', 'edge=1-3', 'offset=0'])
   assert.deepEqual([args.ok, args.edge, args.offset], [true, '1-3', '0'])
 
-  // 偏移：每轴 0–16，同一种子同一个偏移；放在最后抽，前面的随机数和第三稿一样
+  // 偏移：每轴 0–16，同一种子同一个偏移；放在最后抽
   const seen = new Set()
   for (let seed = 1; seed <= 40; seed++) {
     const p = land.sampleLandRound(seed, r)
@@ -5915,43 +5988,44 @@ test('land offset and edge points (第四稿 Q19, Q20): offset 0–16 per axis, 
     const { offset, ...rest } = p
     const { offset: _, ...before } = land.sampleLandRound(seed, { ...r, offset: undefined })
     assert.deepEqual(rest, before)
+    assert.deepEqual([p.routeWidth, p.offLimit], [0.5, 2], '路线题的走廊半宽和上限跟着题目走')
     seen.add(p.offset.join(','))
   }
   assert.ok(seen.size > 20, 'offsets vary from round to round')
   assert.deepEqual(land.sampleLandRound(3, { ...r, offset: { lo: 0, hi: 0 } }).offset, [0, 0])
 
-  // 边缘点：偏移后的场地上，k 个在最外一圈，其余（和起终点）离边缘 ≥ 2 格
-  const w = 32
+  // 边缘点：偏移后的场地上，k 个路线点在最外一圈，其余（和起终点）离边缘 ≥ 2 格
+  const w = 64
   const off = [5, 11]
   const graph = land.buildGraph(gridFromHeights(new Array(w * w).fill(0), w), fieldOf(w, 100, off))
   const x0 = LAND_ORIGIN_T[0] + off[0], z0 = LAND_ORIGIN_T[2] + off[1]
   const ring = (p) => Math.min(p[0] - 0.5 - x0, p[2] - 0.5 - z0, x0 + w - 1 - (p[0] - 0.5), z0 + w - 1 - (p[2] - 0.5))
+  const opts = { points: { lo: 3, hi: 3 }, dist: { lo: 24, hi: 56 } }
   for (let seed = 1; seed <= 20; seed++) {
-    const t = land.sampleOnGraph(graph, rngOf(seed), { type: 'route', dist: { lo: 12, hi: 28 }, points: { lo: 3, hi: 3 }, edge: { lo: 2, hi: 2 } })
+    const t = land.sampleFlatRoute(graph, rngOf(seed), { ...opts, edge: { lo: 2, hi: 2 } })
     assert.ok(t, `seed ${seed}`)
     assert.equal(t.edgePoints.length, 2)
     t.points.forEach((p, i) => assert.equal(ring(p) === 0, t.edgePoints.includes(i), `seed ${seed} point ${i}: ${JSON.stringify(p)}`))
     t.points.forEach((p, i) => { if (!t.edgePoints.includes(i)) assert.ok(ring(p) >= 2) })
     assert.ok(ring(t.start) >= 2 && ring(t.goal) >= 2)
-    const all = [t.start, ...t.points, t.goal]
-    for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) if (!(i === 0 && j === all.length - 1)) assert.ok(Math.hypot(all[i][0] - all[j][0], all[i][2] - all[j][2]) >= 4)
   }
-  // 抽到的比点数多：全部靠边
-  const many = land.sampleOnGraph(graph, rngOf(7), { type: 'route', dist: { lo: 12, hi: 28 }, points: { lo: 2, hi: 2 }, edge: { lo: 5, hi: 5 } })
+  // 抽到的比路线点多：全部靠边
+  const many = land.sampleFlatRoute(graph, rngOf(7), { ...opts, points: { lo: 2, hi: 2 }, edge: { lo: 5, hi: 5 } })
   assert.deepEqual(many.edgePoints, [0, 1])
   // edge 上限是 0：和不给 edge 抽出的题一模一样
   for (let seed = 1; seed <= 10; seed++) {
-    const a = land.sampleOnGraph(graph, rngOf(seed), { type: 'route', dist: { lo: 12, hi: 28 }, points: { lo: 2, hi: 4 }, edge: { lo: 0, hi: 0 } })
-    const b = land.sampleOnGraph(graph, rngOf(seed), { type: 'route', dist: { lo: 12, hi: 28 }, points: { lo: 2, hi: 4 } })
+    const a = land.sampleFlatRoute(graph, rngOf(seed), { ...opts, edge: { lo: 0, hi: 0 } })
+    const b = land.sampleFlatRoute(graph, rngOf(seed), opts)
     assert.deepEqual(a, b)
     assert.deepEqual(a.edgePoints, [])
   }
-  // 寻路题没有边缘点
-  assert.equal(land.sampleOnGraph(graph, rngOf(3), { type: 'goal', dist: { lo: 20, hi: 30 } }).edgePoints, undefined)
 })
 
-/** 陆地寻路的假 mod：land-build 按地形给格子信息（真实世界的窗口按 rejectWindows 拒掉），prepare 回题目和记忆，status 回 world.land */
-function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arenas = ARENAS_LAND() } = {}) {
+/**
+ * 陆地寻路的假 mod：land-build 按地形给格子信息（真实世界的窗口按 rejectWindows 拒掉），prepare 回题目和记忆，status 回 world.land。
+ * 第七稿：prepare 回 judge / width / offLimit（oldMod = 旧 mod，不回）；plan 'off' = 偏离过一次但到达，'offlimit' = 偏离超出上限。
+ */
+function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, oldMod = false, arenas = ARENAS_LAND() } = {}) {
   const world = { builds: [], land: null, params: null }
   const reflects = []
   const onCall = (method, params) => {
@@ -5978,12 +6052,13 @@ function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arena
     const L = world.land
     L.started = 40
     L.startedAtMs = clock()
-    if (plan === 'do' || plan === 'hurt') {
+    if (plan === 'do' || plan === 'hurt' || plan === 'off') {
       L.route.passed = L.route.passed.map((_, i) => 100 + i * 50)
       L.route.next = L.route.passed.length
       L.reachedTick = 400
       L.reachedAtMs = clock()
       world.reachedAtMs = clock()
+      if (plan === 'off' && L.route.off) L.route.off = { count: 1, max: 0.87, now: 0.1, events: [{ from: 120, to: 131, leg: 2, max: 0.87 }] }
       if (plan === 'hurt') {
         L.hurt = { count: 1, total: 1 }
         L.damage = [{ tick: 200, atMs: clock(), source: 'minecraft:fall', amount: 1, health: 19, pos: [10500.3, 101, 9990.2], fallDistance: 4.2 }]
@@ -5999,6 +6074,14 @@ function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arena
       L.fellAtMs = clock()
       while (executor.task.state === 'running') await tick()
       return
+    } else if (plan === 'offlimit') {
+      L.route.passed[0] = 100
+      L.route.next = 1
+      L.route.off = { count: 1, max: 2.31, now: 2.31, events: [{ from: 120, to: null, leg: 2, max: 2.31 }] }
+      L.offroute = { tick: 126, pos: [10520.2, 101, 10001.7], leg: 2, dist: 2.31 }
+      L.offrouteAtMs = clock()
+      while (executor.task.state === 'running') await tick()
+      return
     }
     for (let i = 0; i < 3; i++) await tick()
     executor.task.state = 'done'
@@ -6010,12 +6093,18 @@ function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arena
     prepareData: (params) => {
       world.params = params
       world.reachedAtMs = null
+      const route = params.land.kind === 'route'
       world.land = {
         kind: params.land.kind, started: null, startedAtMs: null, reachedTick: null, reachedAtMs: null,
-        route: { passed: params.land.points.map(() => null), next: 0, early: [] }, hurt: { count: 0, total: 0 }, damage: [], dead: null, fell: null, fellAtMs: null, trace: [], events: []
+        route: { passed: params.land.points.map(() => null), next: 0, ...(route && !oldMod ? { off: { count: 0, max: 0, now: 0, events: [] } } : {}) },
+        offroute: null, offrouteAtMs: null,
+        hurt: { count: 0, total: 0 }, damage: [], dead: null, fell: null, fellAtMs: null, trace: [], events: []
       }
       return {
-        land: { kind: params.land.kind, start: params.land.start, points: params.land.points, goal: params.land.goal, memory: params.land.memory },
+        land: {
+          kind: params.land.kind, start: params.land.start, points: params.land.points, goal: params.land.goal, memory: params.land.memory,
+          ...(oldMod ? {} : { judge: route ? 'corridor' : 'cell', width: params.land.width ?? 0, offLimit: params.land.offLimit ?? 0 })
+        },
         memory: memoryError ? { error: memoryError } : { mode: params.land.memory, cleared: { terrain: 5 }, prefilled: params.land.memory === 'prefill' ? { terrain: 1024 } : null }
       }
     },
@@ -6026,11 +6115,11 @@ function landHarness({ plan = 'do', rejectWindows = 0, memoryError = null, arena
   return { ...h, world, reflects }
 }
 
-test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; prepare carries the stops, the yaw, the markers and the memory mode, nothing handed out; the text lists the points only; reaching in order succeeds; the debrief has the times, the reference time and the trace', async () => {
+test('land route run (§3, Q4, Q6, Q7, Q14, Q15；第七稿): land-build before prepare; prepare carries the route, width / offLimit, the yaw, the markers and the memory mode, nothing handed out; the text gives the polyline and the rules; following it succeeds; the debrief has the times, the reference time, the route and the trace', async () => {
   const h = landHarness()
   const started = h.trainer.start({ sessionId: 'console', arena: 'route', runs: 2, seed: 5 })
   assert.equal(started.ok, true, started.error)
-  assert.match(started.text, /ground=flat，memory=prefill，size=4，points=2-4，edge=0-2，dist=24-56，offset=0-16/)
+  assert.match(started.text, /ground=flat，memory=prefill，size=4，points=2-6，edge=0-2，turn=不限，width=0\.5，offLimit=2，dist=24-56，offset=0-16/)
   await h.done()
   const records = h.records('route')
   assert.equal(records.length, 2)
@@ -6042,11 +6131,13 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; pre
   const prep = h.calls.find(([m]) => m === 'arena/prepare')[1]
   assert.equal(prep.station, 'land')
   assert.deepEqual(prep.items, [])
-  assert.deepEqual(Object.keys(prep.land), ['kind', 'start', 'yaw', 'points', 'goal', 'markers', 'memory'])
-  assert.deepEqual([prep.land.kind, prep.land.markers, prep.land.memory], ['route', true, 'prefill'])
+  assert.deepEqual(Object.keys(prep.land), ['kind', 'start', 'yaw', 'points', 'goal', 'markers', 'memory', 'width', 'offLimit'])
+  assert.deepEqual([prep.land.kind, prep.land.markers, prep.land.memory, prep.land.width, prep.land.offLimit], ['route', true, 'prefill', 0.5, 2])
   const r = records[0]
   assert.equal(r.outcome, 'success', JSON.stringify(r))
-  assert.deepEqual([r.faults, r.doomed, r.reached, r.ground, r.memory, r.size], [[], null, true, 'flat', 'prefill', 4])
+  assert.deepEqual([r.faults, r.doomed, r.reached, r.ground, r.memory, r.size, r.width, r.offLimit], [[], null, true, 'flat', 'prefill', 4, 0.5, 2])
+  assert.equal(r.legs.length, r.points.length + 1)
+  assert.deepEqual(r.reference.path, [r.start, ...r.points, r.goal])
   // 第四稿：记录带偏移和边缘点；题目在偏移后的场地里
   assert.deepEqual(r.offset, off0)
   assert.ok(Array.isArray(r.edgePoints) && r.edgePoints.length <= 2)
@@ -6059,30 +6150,32 @@ test('land route run (§3, Q4, Q6, Q7, Q14, Q15): land-build before prepare; pre
   assert.equal(r.hurt, false)
   assert.deepEqual(r.memoryInfo.prefilled, { terrain: 1024 })
   const text = h.instructions[0]
-  assert.match(text, /^你站在 \(\d+\.5, 101, \d+\.5\)。请以最快速度按顺序经过下面 \d 个点，最后走到终点/)
+  assert.match(text, new RegExp(`^你站在 \\(\\d+\\.5, 101, \\d+\\.5\\)。请以最快速度沿下面这条路线走到终点 \\(\\d+\\.5, 101, \\d+\\.5\\)。路线是从起点出发、依次连到下面各点、最后连到终点的折线，一共 ${r.points.length + 1} 段：`))
   assert.match(text, /\n1\. \(\d+\.5, 101, \d+\.5\)\n2\. /)
-  assert.doesNotMatch(text, /记忆|场地|掉下去|平地/)
-  // 2026-11-29：写明判定的高度（与 LandArena.at 的 1.0 / 0.5 一致）和按用时比
-  assert.match(text, /脚的高度和点相差不超过 1 格；跳在空中从格子上方越过、脚高出点 1 格以上的不算/)
-  assert.match(text, /脚的高度要和终点相差不超过半格/)
-  assert.match(text, /这道题比的是用时：先要做对（按规则到达），做对的前提下用时越短越好；树执行时的操作次数排在用时之后/)
+  assert.match(text, /离它的水平距离不超过 0\.5 格，脚比它高不超过 1\.5 格、低不超过 1 格/)
+  assert.match(text, /离当前段（那条线段）的水平距离要一直不超过 0\.5 格。超过就算偏离路线，本轮不算做对/)
+  assert.match(text, /超过 2 格本轮立即结束/)
+  assert.match(text, /这道题比的是用时：先要做对（沿路线到达终点、全程不偏离），做对的前提下用时越短越好；树执行时的操作次数排在用时之后/)
+  assert.doesNotMatch(text, /记忆|场地|掉下去|平地|刹车|减速/)
   const debrief = h.reflects.find(([k]) => k === 'release')[2]
   assert.match(debrief, /本轮结果：success（到达）/)
   assert.match(debrief, /从开始移动到到达：360 tick（18\.0 秒）/)
-  assert.match(debrief, new RegExp(`参照用时：${r.reference.ticks} tick`))
-  assert.match(debrief, /以地面疾跑的速度估算；不是用时下限/, '参照用时不写成天花板（2026-11-29）')
-  assert.match(debrief, /1\. \(.*\)：第 100 tick 按顺序经过/)
+  assert.match(debrief, new RegExp(`参照用时：${r.reference.ticks} tick（按路线全长 [\\d.]+ 格、以地面疾跑的速度估算；不是用时下限）`))
+  assert.match(debrief, new RegExp(`路线：起点 → 1 → 2.* → 终点，共 ${r.points.length + 1} 段；走廊半宽 0\\.5 格，偏离上限 2 格。`))
+  assert.match(debrief, /1\. \(.*\)：第 100 tick 到达/)
+  assert.match(debrief, /偏离：全程没有偏离路线。/)
   assert.match(debrief, /受伤：全程没有受伤/)
   assert.match(debrief, /你走过的路/)
-  assert.doesNotMatch(debrief, /参照路线/)
   // 第五稿 Q22：逐 tick 记录单独成文件，jsonl 里只有路径；判定说明只说工具在哪
   assert.equal(r.motion, undefined)
   assert.equal(r.motionFile, `training/motion/${r.taskId}.json`)
   const motion = JSON.parse(fs.readFileSync(path.join(h.dir, r.motionFile), 'utf8'))
   assert.deepEqual([motion.taskId, motion.arena, motion.startMs, motion.rows.length], [r.taskId, 'route', 1_000_000, 3])
-  assert.deepEqual(motion.moments.slice(0, 2), [{ tick: 40, what: '开始移动' }, { tick: 100, what: '按顺序经过第 1 点' }])
+  assert.deepEqual(motion.moments.slice(0, 2), [{ tick: 40, what: '开始移动' }, { tick: 100, what: '到达第 1 点' }])
   assert.deepEqual(motion.moments.at(-1), { tick: 400, what: '到达终点' })
-  assert.match(debrief, /逐 tick 的位置、水平速度、朝向和按键可以用 bt_inspect（what: "motion"）按 tick 范围查。/)
+  assert.match(debrief, /以及离路线当前段（线段）的横向距离（超过走廊半宽就是偏离）和朝向偏差，可以用 bt_inspect（what: "motion"）按 tick 范围查/)
+  // 第七稿：course 带走廊半宽，motion 查询把这把尺子说成判定用的路线
+  assert.deepEqual(motion.course, { start: r.start, points: r.points, goal: r.goal, passed: r.route.passed, started: 40, reached: 400, width: 0.5 })
 })
 
 test('land goal run on real terrain (Q3, Q9, Q10): rejected windows are tried in turn and recorded; damage is recorded but still success; falling off ends the round as fell; a memory error stops the batch', async () => {
@@ -6097,9 +6190,13 @@ test('land goal run on real terrain (Q3, Q9, Q10): rejected windows are tried in
   assert.equal(r.outcome, 'success')
   assert.deepEqual([r.hurt, r.damage, r.damageEvents.length], [true, 1, 1])
   assert.deepEqual(r.window, [h.world.builds[2].window.cx, h.world.builds[2].window.cz])
+  assert.equal(r.width, undefined, '寻路题没有走廊')
+  const prep = h.calls.find(([m]) => m === 'arena/prepare')[1]
+  assert.equal(prep.land.width, undefined)
   const debrief = h.reflects.find(([k]) => k === 'release')[2]
   assert.match(debrief, /受伤：1 次，一共掉了 1\.0 点生命值/)
   assert.match(debrief, /第 200 tick，摔落（minecraft:fall），掉 1\.0 点，剩 19\.0 点，位置 \(10500\.3, 101\.0, 9990\.2\)，摔落距离 4\.20 格/)
+  assert.doesNotMatch(debrief, /偏离/)
 
   const f = landHarness({ plan: 'fall' })
   f.trainer.start({ sessionId: 'console', arena: 'goal', runs: 1, seed: 9 })
@@ -6119,46 +6216,117 @@ test('land goal run on real terrain (Q3, Q9, Q10): rejected windows are tried in
   assert.ok(m.calls.some(([method]) => method === 'arena/finish'))
 })
 
-test('land route judge (Q10): claiming done before passing every point is false_success with skipped; synthetic ground sends a heightmap', async () => {
+test('land route debrief lists per-leg times: length, turn at each end, ticks and speed; an unreached leg says so; goal rounds have none (候选评估证据补充 E1)', () => {
+  // 数字取自 task-20261201094554-12
+  const base = {
+    type: 'route', ground: 'flat', size: 4, memory: 'prefill', outcome: 'success', start: [0, 101, 0], goal: [9, 101, 9], thinkMs: 1000, moveTicks: 799,
+    width: 0.5, offLimit: 2, points: [[1, 101, 1], [2, 101, 2], [3, 101, 3], [4, 101, 4], [5, 101, 5], [6, 101, 6]],
+    legs: [{ length: 52.01, turn: null }, { length: 24, turn: 91 }, { length: 14, turn: 0 }, { length: 70.72, turn: 123 }, { length: 70.18, turn: 179 }, { length: 30.36, turn: 164 }, { length: 5.83, turn: 76 }],
+    route: { passed: [1244, 1320, 1362, 1571, 1777, 1870] }, final: { started: 1096, reachedTick: 1895 }, trace: []
+  }
+  const text = land.debriefText(base)
+  assert.match(text, /各段用时（段长 = 两点格心的水平距离；转角 = 这一段起点 \/ 终点处折线方向的改变量）：/)
+  assert.match(text, /\n  第 1 段 起点 → 1：52\.0 格，起点处 —，终点处 91°，148 tick（0\.351 格\/tick）/)
+  assert.match(text, /\n  第 2 段 1 → 2：24\.0 格，起点处 91°，终点处 0°，76 tick（0\.316 格\/tick）/)
+  assert.match(text, /\n  第 7 段 6 → 终点：5\.8 格，起点处 76°，终点处 —，25 tick（0\.233 格\/tick）/)
+  assert.equal(text.match(/\n  第 \d 段 /g).length, 7)
+  assert.doesNotMatch(text, /连跳|刹|下限/, '只列事实，不写做法')
+
+  const cut = land.debriefText({ ...base, outcome: 'failed', route: { passed: [1244, 1320] }, final: { started: 1096, reachedTick: null } })
+  assert.match(cut, /第 2 段 1 → 2：24\.0 格，起点处 91°，终点处 0°，76 tick/)
+  assert.match(cut, /第 3 段 2 → 3：14\.0 格，起点处 0°，终点处 123°，没有到达/)
+  assert.match(cut, /第 7 段 6 → 终点：5\.8 格，起点处 76°，终点处 —，没有到达/)
+
+  assert.doesNotMatch(land.debriefText({ ...base, type: 'goal', points: [], legs: undefined }), /各段用时/)
+})
+
+test('land route judge (第七稿 Q4 结果 A、Q10): reaching after going off route is failed with offroute; going past offLimit ends the round; claiming done early is false_success; an old mod stops the batch; synthetic ground sends a heightmap and a simplified route', async () => {
+  // 偏离过一次、照样到达：failed，faults 只有 offroute，用时照记
+  const o = landHarness({ plan: 'off' })
+  o.trainer.start({ sessionId: 'console', arena: 'route', runs: 1, seed: 4 })
+  await o.done()
+  const [or] = o.records('route')
+  assert.deepEqual([or.outcome, or.reached, or.faults, or.doomed, or.moveTicks], ['failed', true, ['offroute'], null, 360])
+  const od = o.reflects.find(([k]) => k === 'release')[2]
+  assert.match(od, /本轮到达了终点，但途中偏离过路线，不算做对。/)
+  assert.match(od, /偏离：1 次，最远 0\.87 格：\n  - 第 2 段，第 120–131 tick，最远 0\.87 格/)
+  const om = JSON.parse(fs.readFileSync(path.join(o.dir, or.motionFile), 'utf8'))
+  assert.ok(om.moments.some((x) => x.tick === 120 && x.what === '偏离路线：第 2 段，这次最远 0.87 格'))
+  assert.ok(om.moments.some((x) => x.tick === 131 && x.what === '回到路线'))
+
+  // 超出上限：本轮立即结束，doomed offroute
+  const x = landHarness({ plan: 'offlimit' })
+  x.trainer.start({ sessionId: 'console', arena: 'route', runs: 1, seed: 4 })
+  await x.done()
+  const [xr] = x.records('route')
+  assert.deepEqual([xr.outcome, xr.doomed, xr.reached], ['failed', 'offroute', false])
+  assert.deepEqual(xr.faults, ['unreached', 'offroute'])
+  const xd = x.reflects.find(([k]) => k === 'release')[2]
+  assert.match(xd, /本轮提前结束：偏离路线超出上限。/)
+  assert.match(xd, /第 120–\? tick（没有回到路线）/)
+  assert.match(xd, /偏离超出上限：第 126 tick 在 \(10520\.2, 101\.0, 10001\.7\)，离第 2 段 2\.31 格，本轮结束。/)
+
+  // 没到达就报完成
   const h = landHarness({ plan: 'skip' })
   h.trainer.start({ sessionId: 'console', arena: 'route', runs: 1, seed: 4, ground: 'synthetic' })
   await h.done()
   const [r] = h.records('route')
   assert.equal(r.outcome, 'false_success')
-  assert.deepEqual(r.faults, ['unreached', 'skipped'])
+  assert.deepEqual(r.faults, ['unreached'])
   const b = h.world.builds[0]
   assert.equal(b.ground, 'synthetic')
   assert.equal(b.heights.length, 64 * 64)
   assert.equal(Math.min(...b.heights), 0)
   assert.ok(Array.isArray(r.cliffs))
-  assert.match(land.debriefText(r), /没有按顺序经过/)
+  assert.equal(r.legs.length, r.points.length + 1)
+  assert.match(land.debriefText(r), /：没有到达/)
+
+  // 旧 mod：不回 judge / width，停止整组
+  const old = landHarness({ oldMod: true })
+  old.trainer.start({ sessionId: 'console', arena: 'route', runs: 2, seed: 4 })
+  await old.done()
+  const olds = old.records('route')
+  assert.equal(olds.length, 1)
+  assert.equal(olds[0].outcome, 'aborted')
+  assert.match(olds[0].error, /mod 不支持路线题的走廊判定（第七稿），需要重新编译 mod/)
 })
 
-test('land report (Q15): grouped by ground by default (in the order flat → synthetic → real), split by memory mode when both are present; arrival rate, fell, hurt, move ticks and the ratio to the reference', async () => {
+test('land report (Q15；第七稿): grouped by ground by default (in the order flat → synthetic → real), split by memory mode when both are present; success rate, fell, off-route runs and distances, hurt, move ticks and the ratio to the reference; --by width', async () => {
   const { summarize, formatSummary } = await import('../src/training/report.js')
-  const rec = (o) => ({ type: 'route', ground: 'flat', memory: 'prefill', points: [[0, 0, 0], [1, 1, 1]], dist: 20, reference: { ticks: 100 }, moveTicks: 120, ratio: 1.2, thinkMs: 3000, taskMs: 9000, damage: 0, hurt: false, doomed: null, faults: [], outcome: 'success', ...o })
+  const rec = (o) => ({ type: 'route', ground: 'flat', memory: 'prefill', points: [[0, 0, 0], [1, 1, 1]], dist: 20, width: 0.5, reference: { ticks: 100 }, route: { off: { count: 0, max: 0.3 } }, moveTicks: 120, ratio: 1.2, thinkMs: 3000, taskMs: 9000, damage: 0, hurt: false, doomed: null, faults: [], outcome: 'success', ...o })
   const records = [
     rec({ ground: 'terrain', moveTicks: 300, ratio: 2 }),
     rec({}),
     rec({ ground: 'synthetic', moveTicks: 200, ratio: 1.5, hurt: true, damage: 2 }),
     rec({ outcome: 'failed', doomed: 'fell', faults: ['unreached', 'fell'], moveTicks: null, ratio: null }),
-    rec({ outcome: 'false_success', faults: ['unreached', 'skipped'], moveTicks: null, ratio: null })
+    rec({ outcome: 'failed', faults: ['offroute'], route: { off: { count: 2, max: 1.1 } } }),
+    rec({ outcome: 'failed', doomed: 'offroute', faults: ['unreached', 'offroute'], route: { off: { count: 1, max: 2.4 } }, moveTicks: null, ratio: null })
   ]
   const s = summarize(records, { by: 'target' })
   assert.equal(s.lander, true)
-  assert.deepEqual(s.rows.map((r) => [r.key, r.runs, r.success, r.fell, r.skipped, r.hurtRuns]), [['平地', 3, 1, 1, 1, 0], ['模拟起伏', 1, 1, 0, 0, 1], ['真实世界', 1, 1, 0, 0, 0]])
+  assert.deepEqual(s.rows.map((r) => [r.key, r.runs, r.success, r.fell, r.offRuns, r.offrouteEnd, r.hurtRuns]), [['平地', 4, 1, 1, 2, 1, 0], ['模拟起伏', 1, 1, 0, 0, 0, 1], ['真实世界', 1, 1, 0, 0, 0, 0]])
   assert.deepEqual([s.total.medianMoveTicks, s.total.medianRatio, s.total.hurtSuccess], [200, 1.5, 1])
   const text = formatSummary(s)
-  assert.match(text.split('\n')[0], /^地形\t轮数\t到达率\t虚报\t失败\t超时\t中止\t掉出场地\t死亡\t跳过点\t受伤轮次/)
-  assert.match(text, /\n平地\t3\t33%\t1\t1\t0\t0\t1\t0\t1\t0%/)
+  assert.match(text.split('\n')[0], /^地形\t轮数\t成功率\t虚报\t失败\t超时\t中止\t掉出场地\t死亡\t偏离过\t偏离超上限\t偏离次数中位\t最远偏离中位\t受伤轮次/)
+  assert.match(text, /\n平地\t4\t25%\t0\t3\t0\t0\t1\t0\t2\t1\t/)
   const split = summarize([...records, rec({ memory: 'none' })], { by: 'ground' })
   assert.deepEqual(split.split.map((p) => p.title), ['【记忆预填】', '【记忆不预填】'])
-  const goals = summarize([rec({ type: 'goal', points: [] })], { by: 'dist' })
+  const goals = summarize([rec({ type: 'goal', points: [], width: undefined, route: null })], { by: 'dist' })
   assert.equal(goals.router, false)
-  // 第四稿 Q20：按边缘点数分组；第四稿之前的路线题记录没有 edgePoints，算 0 个
+  assert.doesNotMatch(formatSummary(goals), /偏离/)
+  assert.deepEqual(goals.rows.map((r) => r.key), ['16–24 格'])
+  // 第四稿 Q20：按边缘点数分组
   const byEdge = summarize([rec({}), rec({ edgePoints: [1] }), rec({ edgePoints: [0, 2], outcome: 'failed', doomed: 'fell' })], { by: 'edge' })
   assert.deepEqual(byEdge.rows.map((x) => [x.key, x.runs, x.fell]), [['0 个靠边', 1, 0], ['1 个靠边', 1, 0], ['2 个靠边', 1, 1]])
   assert.match(formatSummary(byEdge).split('\n')[0], /^边缘点\t/)
-  assert.doesNotMatch(formatSummary(goals), /跳过点/)
-  assert.deepEqual(goals.rows.map((r) => r.key), ['16–24 格'])
+  // 第七稿：按走廊半宽分组
+  const byWidth = summarize([rec({}), rec({ width: 1 }), rec({ width: 1, outcome: 'failed', faults: ['offroute'] })], { by: 'width' })
+  assert.deepEqual(byWidth.rows.map((x) => [x.key, x.runs, x.success]), [['宽 0.5', 1, 1], ['宽 1', 2, 1]])
+  assert.match(formatSummary(byWidth).split('\n')[0], /^走廊半宽\t/)
+  // 离线运行代码工具设计方案 §3.4：有轮次用过 run_code 才多一列 run_code 中位
+  assert.doesNotMatch(text, /run_code中位/)
+  const coded = summarize([rec({ codeRuns: 3 }), rec({ codeRuns: 5 }), rec({ codeRuns: 0 })], { by: 'ground' })
+  const codedText = formatSummary(coded)
+  assert.match(codedText.split('\n')[0], /\trun_code中位$/)
+  assert.match(codedText.split('\n')[1], /\t3$/)
 })

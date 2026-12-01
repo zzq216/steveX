@@ -16,6 +16,9 @@ export const CLAIM_BETTER = Object.freeze(['new', 'old'])
 export const CLAIM_BASIS = Object.freeze(['measured', 'inferred'])
 export const CLAIM_STATUS = Object.freeze(['open', 'confirmed', 'refuted'])
 const MAX_CLAIMS = 3
+/** 一个候选带几处改动、每处几条判断（候选与问题核对改进设计方案 §2.1） */
+export const MAX_CHANGES = 3
+const MAX_CHANGE_CLAIMS = 2
 
 export class CapsuleVersions {
   /**
@@ -46,6 +49,7 @@ export class CapsuleVersions {
     if (!note || typeof note !== 'object' || Array.isArray(note)) {
       return { ok: false, errors: ['versionNote is required when replacing (replaces given): { change, claims } or { change, none } — see the parameter description'] }
     }
+    if (note.changes !== undefined) return CapsuleVersions.checkChanges(note)
     const change = typeof note.change === 'string' ? note.change.trim() : ''
     if (!change) errors.push('versionNote.change 必填：相对旧版改了什么（一两句）')
     const claims = Array.isArray(note.claims) ? note.claims : note.claims == null ? [] : null
@@ -70,6 +74,41 @@ export class CapsuleVersions {
   }
 
   /**
+   * 一个候选带几处改动（候选与问题核对改进设计方案 §2.1）：{ changes: [{ id?, nodes, change, claims }], change? }。
+   * 判断按条摊平进 claims（每条带 change: id），另存 changes: [{ id, nodes, change }]。节点是否真的改动过由保存时核对（bridge）。
+   */
+  static checkChanges(note) {
+    const errors = []
+    const list = Array.isArray(note.changes) ? note.changes : null
+    if (!list || list.length === 0) return { ok: false, errors: ['versionNote.changes 要是非空数组：[{ id?, nodes: ["子树里的节点 id"], change, claims: [1–2 条] }]'] }
+    if (list.length > MAX_CHANGES) errors.push(`versionNote.changes 最多 ${MAX_CHANGES} 处改动（一个候选改得太多，失败时分不清是哪一处）`)
+    if (note.claims !== undefined || note.none !== undefined) errors.push('写了 versionNote.changes 时，判断写在每处改动的 claims 里，顶层不写 claims / none')
+    const changes = []
+    const claims = []
+    const ids = new Set()
+    for (const [i, item] of list.entries()) {
+      const at = `versionNote.changes[${i}]`
+      if (!item || typeof item !== 'object' || Array.isArray(item)) { errors.push(`${at} 要是对象`); continue }
+      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : String.fromCharCode(65 + i)
+      if (ids.has(id)) errors.push(`${at}.id "${id}" 重复了`)
+      ids.add(id)
+      const nodes = Array.isArray(item.nodes) ? item.nodes.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim().replace(/^\/+/, '')) : []
+      if (!nodes.length) errors.push(`${at}.nodes 必填：这处改动改了子树里的哪些节点（节点 id，如 "c.2.1.3.1.1.1"）`)
+      const change = typeof item.change === 'string' ? item.change.trim() : ''
+      if (!change) errors.push(`${at}.change 必填：这处改了什么`)
+      const own = Array.isArray(item.claims) ? item.claims : []
+      if (own.length < 1 || own.length > MAX_CHANGE_CLAIMS) errors.push(`${at}.claims 要 1–${MAX_CHANGE_CLAIMS} 条：这处改动在什么情况下比旧版好 / 差`)
+      const checked = CapsuleVersions.check({ change: change || '-', claims: own })
+      if (!checked.ok) errors.push(...checked.errors.map((e) => e.replace(/^versionNote\./, `${at}.`)))
+      else for (const c of checked.note.claims) claims.push({ ...c, change: id })
+      changes.push({ id, nodes, change })
+    }
+    if (errors.length) return { ok: false, errors }
+    const summary = typeof note.change === 'string' && note.change.trim() ? note.change.trim() : changes.map((c) => `${c.id}：${c.change}`).join('；')
+    return { ok: true, note: { change: summary, changes, claims } }
+  }
+
+  /**
    * 记下一次替换：key = "folder/name"，hash = 新版，parent = 被替换的旧版。同一哈希再记一次会覆盖说明、保留已有判断的核对。
    * repin（换引用方案 R3）：只换了引用的新版 [{ ref, from: [旧哈希], to }]，说明由系统生成、没有判断
    */
@@ -78,6 +117,7 @@ export class CapsuleVersions {
     versions[hash] = {
       parent, at: new Date(this.now()).toISOString(), ...(by ? { by } : {}),
       change: note.change, ...(note.none ? { none: note.none } : {}),
+      ...(note.changes?.length ? { changes: note.changes } : {}),
       ...(repin?.length ? { repin } : {}),
       // 候选（候选版本实测设计方案 D1）：{ revises? }——存成候选、当前版没换；revises = 修订自哪个旧候选
       ...(candidate ? { candidate } : {}),

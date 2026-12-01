@@ -205,6 +205,28 @@ test('SubTree：退出时实例帧留一份在任务上，bt_inspect blackboard 
   assert.deepEqual(task.blackboard.snapshot(), { target: 6, pressed: 2 }, '任务帧照旧只拿到 outputs')
 })
 
+test('SubTree：胶囊里的叶子失败、原地重试时接回同一个实例帧（前面节点写的键还在，前面的动作不重跑）', async () => {
+  const markThenSlot = {
+    folder: 'trees',
+    name: 'test.mark-then-slot',
+    signature: { inputs: {}, outputs: {} },
+    body: { seq: '先记一个键再用它', do: [
+      { act: 'key/hotbar', params: { slot: 1 }, writes: { n: '+1' } },
+      { act: 'container/slot', params: { slot: '$n' } } // 没开界面：假 mod 报错
+    ] }
+  }
+  const mod = new FakeMod()
+  const { executor, events, requests } = makeRuntime({ mod, capsules: [markThenSlot] })
+  executor.startTask({ tree: { seq: 's', do: [{ use: 'trees/test.mark-then-slot' }] } })
+  await runUntil(executor, () => executor.task.state === 'suspended')
+  assert.equal(events.find((e) => e.event === 'task/retry')?.nodeId, 'n1.1/c.2')
+  const exits = events.filter((e) => e.event === 'node' && e.id === 'n1.1/c.2' && e.phase === 'exit')
+  assert.equal(exits.length, 2, '失败一次 + 重试一次')
+  for (const e of exits) assert.match(e.error, /no menu for screen none/, '重试时还读得到 $n，不是 blackboard has no key "n"')
+  assert.match(requests.at(-1).evidence.error, /no menu for screen none/)
+  assert.equal(mod.calls.filter(([m]) => m === 'key/hotbar').length, 1, '前面的动作没重跑')
+})
+
 test('SubTree：调用点参数按 signature 校验', () => {
   const { executor } = makeRuntime({ capsules: [pressTwice] })
   assert.throws(() => executor.startTask({ tree: { use: 'trees/test.press-twice', params: { slot: 'six' } } }), /param "slot" must be int/)
@@ -525,4 +547,18 @@ test('快照等状态稳定（observe.settle）：动作后服务端结果晚到
   await runUntil(raw.executor, () => raw.executor.task.state !== 'running')
   const first = raw.events.find((e) => e.event === 'node' && e.id === 'n1.1' && e.status === 'FAILURE')
   assert.match(first.error, /expect 不成立/)
+})
+
+test('blackboard/compare 的 value 写 "$另一个键"：比较两个黑板值；引用的键不存在 = 不成立（2026-11-30 写进命令说明）', async () => {
+  const run = async (value) => {
+    const { executor } = makeRuntime()
+    executor.startTask({ blackboard: { a: 3, b: 3, c: 4 }, tree: { seq: 's', do: [{ cond: 'blackboard/compare', params: { key: 'a', op: '==', value } }] } })
+    await runUntil(executor, () => executor.task.state === 'done' || executor.task.pending?.type === 'failed')
+    return executor.task.state === 'done' ? 'done' : 'failed'
+  }
+  assert.equal(await run('$b'), 'done')
+  assert.equal(await run('$c'), 'failed')
+  assert.equal(await run(3), 'done')
+  const { registry } = makeRuntime()
+  assert.match(registry.get('blackboard/compare').description, /value 可以写 "\$另一个键"/)
 })

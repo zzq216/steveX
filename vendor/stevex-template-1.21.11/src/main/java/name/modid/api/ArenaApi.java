@@ -171,7 +171,7 @@ public class ArenaApi {
     /** prepare 的 land 参数（陆地寻路方案 §3、Q4b、Q6、Q11）；不给 → null */
     private static name.modid.arena.LandArena.Setup landSetup(Object v) {
         if (v == null) return null;
-        if (!(v instanceof Map<?, ?> m)) throw new IllegalArgumentException("land must be { kind, start, yaw, points, goal, markers?, memory? }");
+        if (!(v instanceof Map<?, ?> m)) throw new IllegalArgumentException("land must be { kind, start, yaw, points, goal, markers?, memory?, width?, offLimit? }");
         if (!(m.get("kind") instanceof String kind)) throw new IllegalArgumentException("land.kind must be route or goal");
         double[] start = landPos(m.get("start"), "land.start");
         double[] goal = landPos(m.get("goal"), "land.goal");
@@ -184,7 +184,10 @@ public class ArenaApi {
         boolean markers = !Boolean.FALSE.equals(m.get("markers"));
         Object memory = m.get("memory");
         if (memory != null && !"prefill".equals(memory) && !"none".equals(memory)) throw new IllegalArgumentException("land.memory must be prefill or none");
-        return new name.modid.arena.LandArena.Setup(kind, start, yaw, points, goal, markers, memory == null ? "none" : (String) memory);
+        // 第七稿（Q4）：路线题的走廊半宽、偏离上限；LandArena.check 要求路线题两个都给
+        double width = m.get("width") instanceof Number w ? w.doubleValue() : 0;
+        double offLimit = m.get("offLimit") instanceof Number o ? o.doubleValue() : 0;
+        return new name.modid.arena.LandArena.Setup(kind, start, yaw, points, goal, markers, memory == null ? "none" : (String) memory, width, offLimit);
     }
 
     private static double[] landPos(Object v, String what) {

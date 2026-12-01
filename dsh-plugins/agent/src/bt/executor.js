@@ -510,8 +510,9 @@ export class Executor extends EventEmitter {
         this.log(task.taskId, {
           event: 'node', phase, id: node.id, type: node.type, name: node.name ?? undefined,
           status, error: phase === 'exit' && status === FAILURE ? node.lastError ?? undefined : undefined,
-          // 调用胶囊的节点（Compute / 条件代码 / SubTree）退出时记下钉过哈希的引用：胶囊使用统计据此累计（整理方案 D1）
-          ref: phase === 'exit' ? node.spec.ref ?? undefined : undefined,
+          // 调用胶囊的节点（Compute / 条件代码 / SubTree）记下钉过哈希的引用：胶囊使用统计按退出事件累计（整理方案 D1）；
+          // 进入时也写（2026-12-01）：任务在子树里中断（掉出场地、abort）时子树没有退出事件，靠进入事件认出"执行过这个候选"
+          ref: node.spec.ref ?? undefined,
           args: phase === 'exit' && typeof node.spec.ref === 'string' ? node.callArgs ?? undefined : undefined,
           // 叶子本次发出的 mod 调用（任务历史方案 H1）：成本画像据此按节点 / 胶囊汇总
           // calls.observe / calls.settle 是执行器的观察与等稳定读取，成本画像不算进 agent 的 mod 调用（2026-11-13）

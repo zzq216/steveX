@@ -182,7 +182,10 @@ test('端到端：节点退出事件带钉过哈希的 ref；任务结束并进�
   const condExit = events.find((e) => e.event === 'node' && e.phase === 'exit' && e.type === 'Condition')
   assert.equal(condExit.ref, refs['test.has-item'])
   assert.equal(condExit.status, 'FAILURE')
-  assert.ok(!events.some((e) => e.event === 'node' && e.phase === 'enter' && e.ref), '进入事件不带 ref')
+  // 进入事件也带 ref（2026-12-01：任务在子树里中断时靠它认出执行过的候选），但不带 args，统计只按退出累计
+  const condEnter = events.find((e) => e.event === 'node' && e.phase === 'enter' && e.type === 'Condition')
+  assert.equal(condEnter.ref, refs['test.has-item'])
+  assert.ok(!events.some((e) => e.event === 'node' && e.phase === 'enter' && e.args), '进入事件不带 args')
   assert.ok(!events.some((e) => e.event === 'node' && e.type === 'Steps' && e.ref))
   const has = stats.get(refs['test.has-item'])
   assert.deepEqual([has.calls, has.ok, has.fail, has.error, has.tasksDone], [1, 0, 1, 0, 1])

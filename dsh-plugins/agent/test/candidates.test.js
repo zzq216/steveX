@@ -140,6 +140,9 @@ test('候选：本任务执行过的候选，复盘请求列出它；结束复�
   assert.equal(library.readManifest()[KEY].candidate, undefined)
   assert.equal(library.versions.get(KEY, v2).promoted.reason, '这次一样对')
   assert.equal(library.versions.get(KEY, v2).parent, v1, '原当前版成为它的上一版')
+  const kt = Object.fromEntries(knowledgeTools({ registry: ctx.registry, library, game: ctx.game, maxOutputChars: 20000 }).map((t) => [t.name, t]))
+  const chain = (await kt.capsule_get.execute({ ref: KEY })).versionChain
+  assert.deepEqual([chain[0].ref, chain[0].promoted.reason], [`${KEY}@${v2}`, '这次一样对'], '链上的版本写出结局（2026-11-30）')
   // 下完结论再存新候选，建立在新的当前版上
   const next = save(ctx, c, V3, { candidate: true, replaces: v2, versionNote: NOTE })
   assert.equal(next.ok, true, JSON.stringify(next))
@@ -231,6 +234,41 @@ test('候选：capsule_get 显示候选、against 给子树和代码的差异；
   assert.deepEqual(diffLines('a\nb\nc', 'a\nx\nc').rows, [{ op: '+', line: 2, text: 'x' }, { op: '-', line: 2, text: 'b' }])
 })
 
+test('候选：放弃过的版本只改签名 hint 也不能再存成候选；它的判断不再列进只跑了旧版的复盘；capsule_get 写出结局与理由（2026-11-30）', async () => {
+  const ctx = setup()
+  const { library, bridge, v1 } = ctx
+  const first = await runTask(ctx, KEY)
+  const v2 = save(ctx, first.requestId, V2, { candidate: true, replaces: v1, versionNote: NOTE }).ref.split('@')[1]
+  assert.equal(bridge.reflectDone({ sessionId: 's1', requestId: first.requestId, summary: '存了候选' }).ok, true)
+
+  // 跑当前版的任务：候选还在，它的判断列出来；这次复盘放弃它
+  const second = await runTask(ctx, KEY)
+  assert.match(second.text, new RegExp(`${KEY}@${v2}（替换了 @${v1}）\\[0\\]`))
+  const dropped = bridge.decideCandidate({ sessionId: 's1', requestId: second.requestId, ref: KEY, action: 'discard', reason: '末项输出不合签名' })
+  assert.equal(dropped.ok, true, dropped.error)
+
+  // 只改 hint（或补一个空的 outputs 写法差异）= 同一个行为：拒绝；body 改了照常能存
+  const hinted = { inputs: { n: { type: 'int', required: true, hint: '要乘 2 的数' } }, outputs: { double: { type: 'int', hint: '结果' } } }
+  assert.match(save(ctx, second.requestId, V2, { signature: hinted, candidate: true, replaces: v1, versionNote: NOTE }).errors[0], new RegExp(`only in signature hints.*${v2}|${v2}.*only in signature hints|discarded ${KEY}@${v2} only in signature hints`))
+  const fixed = save(ctx, second.requestId, V2.replace('p.n + p.n', '2 * p.n'), { signature: hinted, candidate: true, replaces: v1, versionNote: NOTE })
+  assert.equal(fixed.ok, true, JSON.stringify(fixed))
+  assert.equal(bridge.decideCandidate({ sessionId: 's1', requestId: second.requestId, ref: KEY, action: 'discard', reason: '测试用' }).ok, true)
+  assert.equal(bridge.reflectDone({ sessionId: 's1', requestId: second.requestId, summary: '放弃了' }).ok, true)
+
+  // 再跑当前版：放弃掉的候选不会再跑，它的判断不列
+  const third = await runTask(ctx, KEY)
+  assert.doesNotMatch(third.text, /（替换了 @/)
+
+  // capsule_get：不在链上的版本写出结局与理由
+  const tools = Object.fromEntries(knowledgeTools({ registry: ctx.registry, library, game: ctx.game, maxOutputChars: 20000 }).map((t) => [t.name, t]))
+  const got = await tools.capsule_get.execute({ ref: KEY })
+  const other = got.otherVersions.find((o) => o.ref === `${KEY}@${v2}`)
+  assert.equal(other.discarded.reason, '末项输出不合签名')
+  assert.ok(other.discarded.at && other.discarded.by)
+  assert.equal(got.otherVersions.find((o) => o.ref === fixed.ref).discarded.reason, '测试用')
+  assert.equal(got.versionChain[0].discarded, undefined, '当前版没有结局字段')
+})
+
 test('候选：任务历史记下用到的候选，task_get 的正文列出来（D6）', async () => {
   const { TaskHistory } = await import('../src/history/store.js')
   const { tempDir } = await import('./helpers.js')
@@ -239,4 +277,21 @@ test('候选：任务历史记下用到的候选，task_get 的正文列出来�
   assert.deepEqual(history.read('task-1').candidates, [{ ref: `${KEY}@aaaa1111`, current: `${KEY}@bbbb2222`, ran: true }])
   history.record({ task: { taskId: 'task-1', goal: '算 42', state: 'done', spec: null } })
   assert.equal(history.read('task-1').candidates.length, 1, '再写一次（手动补评估）沿用')
+})
+
+test('capsule_get 的已知问题一次给 10 条、从新到旧，issuesOffset 翻页（2026-11-30）', async () => {
+  const { TaskHistory } = await import('../src/history/store.js')
+  const ctx = setup()
+  const history = new TaskHistory({ dir: null })
+  history.notes.issues[KEY] = Array.from({ length: 12 }, (_, i) => ({ id: `task-${i}#0`, hash: i % 2 ? ctx.v1 : 'aaaa1111', node: `c.${i}`, kind: 'time', problem: `p${i}`, evidence: 'e', status: i === 3 ? 'resolved' : 'open', at: new Date(Date.UTC(2026, 10, 1, i)).toISOString() }))
+  const tools = Object.fromEntries(knowledgeTools({ registry: ctx.registry, library: ctx.library, history, game: ctx.game, maxOutputChars: 20000 }).map((t) => [t.name, t]))
+  const first = await tools.capsule_get.execute({ ref: KEY })
+  assert.deepEqual(first.knownIssues.map((n) => n.id), ['task-11#0', 'task-10#0', 'task-9#0', 'task-8#0', 'task-7#0', 'task-6#0', 'task-5#0', 'task-4#0', 'task-2#0', 'task-1#0'], '从新到旧，resolved 的不列')
+  assert.deepEqual([first.knownIssuesTotal, first.knownIssuesOffset, first.knownIssuesNext], [11, 0, 10])
+  assert.deepEqual([first.knownIssues[0].version, first.knownIssues[1].version, first.knownIssues[0].node], ['这个版本', '针对 @aaaa1111', 'c.11'])
+  const second = await tools.capsule_get.execute({ ref: KEY, issuesOffset: 10 })
+  assert.deepEqual([second.knownIssues.map((n) => n.id), second.knownIssuesNext], [['task-0#0'], undefined])
+  history.notes.issues[KEY] = history.notes.issues[KEY].slice(0, 2)
+  const few = await tools.capsule_get.execute({ ref: KEY })
+  assert.deepEqual([few.knownIssues.length, few.knownIssuesTotal], [2, undefined], '一页放得下就不写总数')
 })

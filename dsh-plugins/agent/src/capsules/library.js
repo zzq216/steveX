@@ -306,12 +306,29 @@ export class CapsuleLibrary {
     if (hash === info.candidate) throw new LibraryError(`this is the same as the existing candidate ${key}@${hash}`)
     const record = this.versions.get(key, hash)
     if (record?.discarded) throw new LibraryError(`${key}@${hash} was discarded before (${record.discarded.reason}); a candidate cannot bring it back`)
+    const twin = this.discardedTwin(key, storedOf(entry))
+    if (twin) throw new LibraryError(`this differs from the discarded ${key}@${twin.hash} only in signature hints (${twin.reason}); a candidate cannot bring it back`)
     if (this.versionHashes(key).includes(hash)) throw new LibraryError(`this is the old version ${key}@${hash}; to use it, reference it with @${hash} (write in its version note when it is better)`)
     const { created } = this.writeFile(folder, entry)
     const previous = info.candidate ?? null
     manifest[key] = { ...info, candidate: hash }
     this.writeManifest(manifest)
     return { ref: `${key}@${hash}`, hash, created, previous }
+  }
+
+  /**
+   * 放弃过的版本里和 entry 只差签名 hint（说明文字）的那一版：哈希不同、行为相同。2026-11-30 复盘把放弃过的候选
+   * 改了 hint 重存，绕过了上面按哈希的"放弃过的不能再存成候选"。文件已归档的版本比不了，不算。
+   * @returns {{ hash, reason } | null}
+   */
+  discardedTwin(key, entry) {
+    const want = substanceOf(entry)
+    for (const [hash, record] of Object.entries(this.versions.all(key))) {
+      if (!record?.discarded) continue
+      const old = this.tryGet(`${key}@${hash}`)
+      if (old && substanceOf(old) === want) return { hash, reason: record.discarded.reason }
+    }
+    return null
   }
 
   /** 转正（D4）：manifest 的当前版换成候选，候选清空。@returns {{ key, hash, parent, description }} */
@@ -476,6 +493,22 @@ function storedOf(entry) {
     ...(entry.preconditions?.length ? { preconditions: entry.preconditions } : {}),
     body: entry.body
   }
+}
+
+/** 条目的"行为"：签名去掉 hint、空的 inputs / outputs 当没写，加 preconditions 与 body（discardedTwin 用） */
+function substanceOf(entry) {
+  const signature = {}
+  for (const [k, v] of Object.entries(entry.signature ?? {})) {
+    if ((k === 'inputs' || k === 'outputs') && v && typeof v === 'object') {
+      const specs = Object.fromEntries(Object.entries(v).map(([name, spec]) => {
+        if (!spec || typeof spec !== 'object') return [name, spec]
+        const { hint: _hint, ...rest } = spec
+        return [name, rest]
+      }))
+      if (Object.keys(specs).length) signature[k] = specs
+    } else signature[k] = v
+  }
+  return stableStringify({ signature, preconditions: entry.preconditions ?? [], body: entry.body })
 }
 
 function withDescription(stored, description) {

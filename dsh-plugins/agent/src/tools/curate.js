@@ -1,4 +1,4 @@
-import { JSON_OUTPUT, textBlocks, sessionOf } from './shared.js'
+import { JSON_OUTPUT, textBlocks, sessionOf, DESCRIPTION_BOUNDARY } from './shared.js'
 
 /**
  * 胶囊库整理（整理方案 §5.4）：capsule_retire、capsule_describe、bt_curate_done。只在整理回合可用（guard，CURATE_ONLY_TOOLS）；
@@ -37,7 +37,7 @@ export function curateTools({ bridge }) {
       parameters: {
         requestId: { type: 'string', required: true, description: '整理请求 id（如 "k1"）或复盘请求 id（如 "c1"）' },
         ref: { type: 'string', required: true, description: '"code/<名字>" 或 "trees/<名字>"，可带 @hash' },
-        description: { type: 'string', required: true, description: '新的说明：一句话，做什么、在什么前提下用' }
+        description: { type: 'string', required: true, description: `新的说明：一句话，做什么、在什么前提下用。${DESCRIPTION_BOUNDARY}` }
       },
       output: { schema: JSON_OUTPUT, render: (_args, value) => textBlocks(renderChange(value)) },
       async execute(args, exec) {

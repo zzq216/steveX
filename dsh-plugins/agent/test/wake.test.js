@@ -51,6 +51,35 @@ test('E2：Repeat 每轮只让出一次事件循环；循环体里有异步叶�
   assert.equal(events.filter((e) => e.event === 'node' && e.phase === 'exit' && e.type === 'Action').length, 10)
 })
 
+test('ForEach 每项之间、Retry 不等间隔的重试之间都不等心跳（2026-11-30）', async () => {
+  const each = { forEach: '$l', as: 'i', do: { act: 'key/jump', params: { pressed: false } } }
+  const { executor: e1, events: ev1 } = makeRuntime({ mod: new FakeMod(), config: { tickMs: SLOW_BEAT } })
+  e1.start()
+  try {
+    e1.startTask({ tree: each, blackboard: { l: [1, 2, 3, 4, 5, 6, 7, 8] } })
+    e1.tick()
+    await sleep(200)
+    assert.equal(e1.task.state, 'done', '心跳 1 s，200 ms 内只能靠唤醒走完 8 项')
+    assert.equal(ev1.filter((e) => e.event === 'node' && e.phase === 'exit' && e.type === 'Action').length, 8)
+  } finally {
+    e1.stop()
+  }
+
+  // 每次都失败：重试 4 次 = 共 5 次尝试，每次重试都靠唤醒接上
+  const retry = { retry: 4, do: { seq: 'try', do: [{ act: 'key/jump', params: { pressed: false } }, { cond: 'blackboard/has', params: { key: 'never' } }] } }
+  const { executor: e2, events: ev2 } = makeRuntime({ mod: new FakeMod(), config: { tickMs: SLOW_BEAT } })
+  e2.start()
+  try {
+    e2.startTask({ tree: retry })
+    e2.tick()
+    await sleep(200)
+    assert.equal(ev2.filter((e) => e.event === 'node' && e.phase === 'exit' && e.type === 'Action').length, 5, '心跳 1 s，200 ms 内只能靠唤醒重试')
+    assert.equal(ev2.some((e) => e.event === 'node' && e.phase === 'exit' && e.type === 'Retry' && e.status === 'FAILURE'), true)
+  } finally {
+    e2.stop()
+  }
+})
+
 test('E3：同步循环体受唤醒上限约束，到上限就等心跳，不忙转', async () => {
   const tree = { repeat: 'r', n: 500, do: { cond: 'blackboard/has', params: { key: 'k' } } }
   const { executor, events } = makeRuntime({ mod: new FakeMod(), config: { tickMs: SLOW_BEAT, wakeMaxPerBeat: 20 } })

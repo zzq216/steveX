@@ -11,8 +11,8 @@ import org.joml.Matrix4f;
 import org.joml.Vector4f;
 
 /**
- * 陆地寻路训练场的观察标记（docs/陆地寻路训练场设计方案.md Q4b）：起点、各中间点（带序号）、终点各画一根竖直的彩色光柱，
- * 给人看 agent 走到了哪里；已经经过的点变灰。
+ * 陆地寻路训练场的观察标记（docs/陆地寻路训练场设计方案.md Q4b）：起点、各路线点（带序号）、终点各画一根竖直的彩色光柱，
+ * 给人看 agent 走到了哪里；已经到达的点变灰。路线题（第七稿）另把路线的各段画成脚下的虚线：当前段青色、没走到的白色、走完的灰色。
  *
  * <p>agent 和人用的是同一个客户端画面，所以标记要"画出来，但视觉采集不到"：视觉读的是世界渲染结束时的深度（F15），
  * 这里画在 HUD 层——世界渲染之后、不写深度；不用调试图形（会让采集整帧跳过）、不用粒子（可能写进深度）。
@@ -27,6 +27,9 @@ public final class LandMarkerHud {
     private static final int PASSED = 0xFF888888;
     /** 光柱高 3 格，每 0.15 格画一个点 */
     private static final double HEIGHT = 3.0, STEP = 0.15;
+    /** 路线线段：每 0.25 格画一个点，离脚高 0.05 格；当前段 / 没走到 / 走完 */
+    private static final double SEG_STEP = 0.25, SEG_LIFT = 0.05;
+    private static final int SEG_CURRENT = 0xFF33DDDD, SEG_TODO = 0xFFFFFFFF, SEG_DONE = 0xFF888888;
 
     private static volatile Matrix4f worldToClip;
 
@@ -50,6 +53,21 @@ public final class LandMarkerHud {
         if (list == null || pv == null) return;
         Minecraft mc = Minecraft.getInstance();
         int gw = g.guiWidth(), gh = g.guiHeight();
+        List<LandArena.Segment> segs = LandArena.segments();
+        if (segs != null) {
+            for (LandArena.Segment sg : segs) {
+                int color = sg.current() ? SEG_CURRENT : sg.done() ? SEG_DONE : SEG_TODO;
+                double len = Math.hypot(sg.x2() - sg.x1(), sg.z2() - sg.z1());
+                int n = Math.max(1, (int) Math.ceil(len / SEG_STEP));
+                for (int i = 0; i <= n; i++) {
+                    double u = (double) i / n;
+                    double[] s = project(pv, sg.x1() + u * (sg.x2() - sg.x1()), sg.y1() + u * (sg.y2() - sg.y1()) + SEG_LIFT, sg.z1() + u * (sg.z2() - sg.z1()), gw, gh);
+                    if (s == null) continue;
+                    int x = (int) Math.round(s[0]), y = (int) Math.round(s[1]);
+                    g.fill(x, y, x + 2, y + 2, color);
+                }
+            }
+        }
         for (LandArena.Marker m : list) {
             int color = m.passed() && m.kind() != 0 ? PASSED : COLORS[Math.max(0, Math.min(2, m.kind()))];
             double[] top = null;

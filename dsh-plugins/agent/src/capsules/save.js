@@ -34,6 +34,8 @@ export function capsuleNameProblem(name) {
  * - rewriteDraft(ref)：子树里的 task/ 引用 → 本次复盘已转正的 code/…@hash（P4-D7）；返回 null = 没转正，照旧拒绝
  * - check(folder, body)：写库前的附加检查（P4 §5 写死的值、§4.4 子树丢了 read），body 是编译后的执行格式 / 源码；返回错误列表
  * - candidate：存成候选（候选版本实测设计方案 D1），当前版不变；pinCandidate(key) 给子树里不带哈希的引用钉候选（同一次复盘存下的候选）
+ * - compiled：trees 的 body 已经是执行格式（胶囊补丁保存设计方案：补丁应用在库里那一版的正文上），不再编译、id 原样保留
+ * - dryRun：照常校验，不写库，返回 { ok, dryRun: true, body }（body = 要存的执行格式 / 源码）
  *
  * @param {{ library, sandbox, registry }} services
  * @param {'code'|'trees'} folder
@@ -41,7 +43,7 @@ export function capsuleNameProblem(name) {
  * @param {{ rewriteDraft?: (ref: string) => string|null, check?: (folder, body) => string[] }} [hooks]
  * @returns {{ ok: true, ref, hash, created, rewritten? } | { ok: false, errors: string[] }}
  */
-export function saveCapsule({ library, sandbox, registry }, folder, entry, { rewriteDraft = null, check: extraCheck = null, candidate = false, pinCandidate = null } = {}) {
+export function saveCapsule({ library, sandbox, registry }, folder, entry, { rewriteDraft = null, check: extraCheck = null, candidate = false, pinCandidate = null, compiled = false, dryRun = false } = {}) {
   const errors = validateSignature(entry?.signature)
   if (errors.length) return { ok: false, errors }
   let body = entry.body
@@ -56,10 +58,13 @@ export function saveCapsule({ library, sandbox, registry }, folder, entry, { rew
     }
   } else if (folder === 'trees') {
     if (entry.signature.returns) return { ok: false, errors: ['a tree capsule cannot declare returns'] }
-    try {
-      body = compileTree(body, { kind: 'task', rootId: 'c' })
-    } catch (error) {
-      return { ok: false, errors: [error.message] }
+    if (compiled) body = structuredClone(body)
+    else {
+      try {
+        body = compileTree(body, { kind: 'task', rootId: 'c' })
+      } catch (error) {
+        return { ok: false, errors: [error.message] }
+      }
     }
     if (rewriteDraft) {
       walkSpec(body, (node) => {
@@ -101,6 +106,7 @@ export function saveCapsule({ library, sandbox, registry }, folder, entry, { rew
     if (extraErrors.length) return { ok: false, errors: extraErrors }
   }
 
+  if (dryRun) return { ok: true, dryRun: true, body, ...(rewritten.length ? { rewritten } : {}) }
   try {
     const written = candidate ? library.writeCandidate(folder, { ...entry, body }) : library.write(folder, { ...entry, body })
     return { ok: true, ...written, ...(rewritten.length ? { rewritten } : {}) }

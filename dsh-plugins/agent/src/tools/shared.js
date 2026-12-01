@@ -13,6 +13,12 @@ export function jsonText(value, maxChars) {
   return `${text.slice(0, maxChars)}\n…（结果共 ${text.length} 字符，已截断到 ${maxChars}；请缩小查询：加筛选、减 fields 或调小 limit）`
 }
 
+/**
+ * 胶囊说明的边界（候选评估证据补充设计方案 E2）：capsule_save / capsule_describe 的 description 参数共用。
+ * 2026-12-01：没实测的"传 0.9 左右更稳"写进说明，下一轮规划直接照用、和候选混在一起测。
+ */
+export const DESCRIPTION_BOUNDARY = '规划会把说明当成现成结论直接照用：写进来的数字要是实测过的（写明出自哪次任务），没实测过的设想、建议的参数不写在这里——改进设想写进 task_assess 的问题设想，要改胶囊就存候选（版本说明里的判断会被跟踪核对）'
+
 export function textBlocks(text) {
   return [{ type: 'text', text }]
 }

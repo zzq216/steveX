@@ -476,10 +476,15 @@ public final class LandArena {
     // ── 一轮 ─────────────────────────────────────────────────────────────
 
     /**
-     * prepare 的 land 参数：kind = route / goal；start、goal 是脚的位置 [x, y, z]（格子中心）；points 是路线题的中间点（寻路题为空）；
+     * prepare 的 land 参数：kind = route / goal；start、goal 是脚的位置 [x, y, z]（格子中心）；points 是路线题的路线点（寻路题为空）；
      * yaw 是开局的偏航角；markers = 画不画观察标记（Q4b）；memory = prefill / none（Q11，记忆由 ArenaApi 在客户端一侧处理）。
+     * 第七稿（Q4）：路线题是折线 start → points… → goal，width = 走廊半宽、offLimit = 偏离上限（寻路题两个都是 0，不用）。
      */
-    public record Setup(String kind, double[] start, float yaw, List<double[]> points, double[] goal, boolean markers, String memory) {}
+    public record Setup(String kind, double[] start, float yaw, List<double[]> points, double[] goal, boolean markers, String memory,
+                        double width, double offLimit) {}
+
+    /** 到达路线顶点的高度窗口（第七稿 Q4）：脚比顶点高不超过 1.5 格（跳起来最高约 1.25 格）、低不超过 1 格 */
+    private static final double VERTEX_ABOVE = 1.5, VERTEX_BELOW = 1.0;
 
     /** 一次受伤（Q9） */
     private record Hurt(int tick, long atMs, String source, float amount, float health, Vec3 pos, double fall) {}
@@ -498,10 +503,15 @@ public final class LandArena {
         final long startMs;
         Integer moveTick;
         Long moveAtMs;
-        int next; // 下一个要经过的中间点
-        final Integer[] passed;
-        final List<int[]> early = new ArrayList<>(); // [点序号, tick]：顺序不对时到过
-        final boolean[] inEarly;
+        int next; // 路线题：当前段的序号（0 = 起点 → 第 1 点；points.size() = 走向终点那一段）
+        final Integer[] passed; // 每个路线点到达的 tick
+        // 偏离（第七稿 Q4）：每次 {开始 tick, 结束 tick（还没结束为 −1）, 段号（从 1 起）, 最大距离}
+        final List<double[]> offs = new ArrayList<>();
+        double[] openOff; // 正在偏离的那一次（offs 里的同一个数组），没偏离为 null
+        double offMax;
+        double offNow;
+        Map<String, Object> offroute; // 超出上限时 { tick, pos, leg, dist }
+        Long offrouteAtMs;
         Integer reachedTick;
         Long reachedAtMs;
         final List<Hurt> hurts = new ArrayList<>();
@@ -514,7 +524,7 @@ public final class LandArena {
         int lastInFieldTick;
         double[] trace = new double[4096 * TRACE_STRIDE];
         int traceLen; // tick 数
-        final List<int[]> events = new ArrayList<>(); // [tick, 0=起跳 1=落地 2=经过点 3=受伤]
+        final List<int[]> events = new ArrayList<>(); // [tick, 0=起跳 1=落地 2=到达路线点 3=受伤]
         boolean lastGround = true;
         // 判定按移动包（《陆地判定按移动包设计方案》J1、J2）：上一个服务端 tick 以来接受的移动包位置，
         // 每项 {x, y, z, 偏航, 按键, 标志, ms}；tick 里按顺序判定、记行后清空
@@ -532,7 +542,6 @@ public final class LandArena {
             this.startTick = startTick;
             this.startMs = System.currentTimeMillis();
             this.passed = new Integer[setup.points().size()];
-            this.inEarly = new boolean[setup.points().size()];
         }
     }
 
@@ -540,20 +549,33 @@ public final class LandArena {
     /** 客户端每帧读的观察标记快照（Q4b）；没有进行中的一轮或关掉了标记 → null */
     private static volatile List<Marker> markers;
 
-    /** 一个观察标记：label = "起" / 序号 / "终"；kind 0 起点 1 中间点 2 终点；passed = 已经经过 */
+    /** 路线题的线段快照（第七稿 Q4b）；寻路题、关掉标记 → null */
+    private static volatile List<Segment> segments;
+
+    /** 一个观察标记：label = "起" / 序号 / "终"；kind 0 起点 1 路线点 2 终点；passed = 已经到达 */
     public record Marker(double x, double y, double z, String label, int kind, boolean passed) {}
+
+    /** 路线的一段（第七稿 Q4b）：两端是脚的位置；current = 当前段，done = 已经走完 */
+    public record Segment(double x1, double y1, double z1, double x2, double y2, double z2, boolean current, boolean done) {}
 
     public static List<Marker> markers() {
         return markers;
     }
 
-    /** prepare 之前核对：场地已经 build 过、整块场地的 origin 一致，起点、中间点、终点都在本轮场地里 */
+    public static List<Segment> segments() {
+        return segments;
+    }
+
+    /** prepare 之前核对：场地已经 build 过、整块场地的 origin 一致，起点、路线点、终点都在本轮场地里 */
     static void check(BlockPos site, Setup s) {
         Built b = lastBuild;
         if (b == null || !b.site().equals(site)) throw new IllegalStateException("the land field is not built (call arena/land-build first)");
         BlockPos o = b.origin();
         if (!"route".equals(s.kind()) && !"goal".equals(s.kind())) throw new IllegalArgumentException("land.kind must be route or goal: " + s.kind());
         if ("goal".equals(s.kind()) && !s.points().isEmpty()) throw new IllegalArgumentException("land.points must be empty for goal");
+        if ("route".equals(s.kind()) && !(s.width() > 0 && s.offLimit() > s.width())) {
+            throw new IllegalArgumentException("land.width must be > 0 and land.offLimit > land.width for route (route follows a polyline since draft 7)");
+        }
         List<double[]> all = new ArrayList<>(s.points());
         all.add(s.start());
         all.add(s.goal());
@@ -576,11 +598,13 @@ public final class LandArena {
     static void end() {
         round = null;
         markers = null;
+        segments = null;
     }
 
     static void reset() {
         round = null;
         markers = null;
+        segments = null;
         lastBuild = null;
         sourceLevel = null;
         sourceScan = null;
@@ -629,37 +653,98 @@ public final class LandArena {
     }
 
     /**
-     * 按顺序经过、顺序不对时到过、到达（Q4）。移动包里的每个位置和 tick 看到的位置都走这里；
-     * 和上一次判过的位置完全相同就不判（相邻两点在同一格时，同一个位置不能一次过两个）。
+     * 到达、路线进度、偏离（Q4）。移动包里的每个位置和 tick 看到的位置都走这里；
+     * 和上一次判过的位置完全相同就不判。
      * @return 标记要不要重发
      */
     private static boolean judge(Round r, Vec3 p, int t) {
-        if (r.reachedTick != null) return false;
+        if (r.reachedTick != null || r.offroute != null) return false;
         if (p.equals(r.lastJudged)) return false;
         r.lastJudged = p;
+        if (!"route".equals(r.setup.kind())) {
+            // 寻路题：走进终点那一格（脚高差 ≤ 0.5）
+            if (at(p, r.setup.goal(), 0.5)) {
+                r.reachedTick = t;
+                r.reachedAtMs = System.currentTimeMillis();
+                return true;
+            }
+            return false;
+        }
+        return judgeRoute(r, p, t);
+    }
+
+    /**
+     * 路线题（第七稿 Q4）：当前段 = 上一个顶点 → 下一个顶点。先看到没到达下一个顶点（水平 ≤ width，高度窗口见 VERTEX_*）：
+     * 到了就换到下一段（到了终点就是到达）；再算离当前段（线段）的水平距离，超过 width 是偏离，超过 offLimit 记 offroute。
+     * 只看当前段：还没到达顶点时离下一段多近都不算；到达以后冲过顶点的那一部分按离下一段的距离算（等于以顶点为圆心、半径 width 的圆角）。
+     */
+    private static boolean judgeRoute(Round r, Vec3 p, int t) {
         List<double[]> pts = r.setup.points();
         boolean changed = false;
-        // 按顺序经过（Q4）：第 k 个点只有在第 k−1 个经过以后才算；先到了后面的点记"顺序不对时到过"
-        if (r.next < pts.size() && at(p, pts.get(r.next), 1.0)) {
-            r.passed[r.next] = t;
-            r.events.add(new int[]{t, 2});
-            r.next++;
-            changed = true;
+        double[] target = r.next < pts.size() ? pts.get(r.next) : r.setup.goal();
+        if (arrived(p, target, r.setup.width())) {
+            if (r.next < pts.size()) {
+                r.passed[r.next] = t;
+                r.events.add(new int[]{t, 2});
+                r.next++;
+                changed = true;
+            } else {
+                r.reachedTick = t;
+                r.reachedAtMs = System.currentTimeMillis();
+                closeOff(r, t);
+                return true;
+            }
         }
-        for (int j = r.next; j < pts.size(); j++) {
-            boolean here = at(p, pts.get(j), 1.0);
-            if (here && !r.inEarly[j]) r.early.add(new int[]{j, t});
-            r.inEarly[j] = here;
+        double[] a = r.next == 0 ? r.setup.start() : pts.get(r.next - 1);
+        double[] b = r.next < pts.size() ? pts.get(r.next) : r.setup.goal();
+        double d = segmentDistance(p.x, p.z, a[0], a[2], b[0], b[2]);
+        r.offNow = d;
+        if (d > r.offMax) r.offMax = d;
+        if (d > r.setup.width()) {
+            if (r.openOff == null) {
+                r.openOff = new double[]{t, -1, r.next + 1, d};
+                r.offs.add(r.openOff);
+            } else if (d > r.openOff[3]) {
+                r.openOff[3] = d;
+            }
+        } else {
+            closeOff(r, t);
         }
-        if (r.next == pts.size() && at(p, r.setup.goal(), 0.5)) {
-            r.reachedTick = t;
-            r.reachedAtMs = System.currentTimeMillis();
+        if (d > r.setup.offLimit()) {
+            Map<String, Object> off = new LinkedHashMap<>();
+            off.put("tick", t);
+            off.put("pos", vec(p));
+            off.put("leg", r.next + 1);
+            off.put("dist", round2(d));
+            r.offroute = off;
+            r.offrouteAtMs = System.currentTimeMillis();
             changed = true;
         }
         return changed;
     }
 
-    /** 服务器 tick：轨迹、开始移动、中间点、到达、掉出场地、死亡后的收尾（Q8、Q10、Q13） */
+    private static void closeOff(Round r, int t) {
+        if (r.openOff == null) return;
+        r.openOff[1] = t;
+        r.openOff = null;
+    }
+
+    /** 到达路线顶点：水平距离 ≤ width，脚比顶点高不超过 1.5 格、低不超过 1 格 */
+    private static boolean arrived(Vec3 p, double[] v, double width) {
+        double dy = p.y - v[1];
+        return Math.hypot(p.x - v[0], p.z - v[2]) <= width && dy <= VERTEX_ABOVE && dy >= -VERTEX_BELOW;
+    }
+
+    /** 点 (px, pz) 到线段 (ax, az)–(bx, bz) 的水平距离；越过两端按到端点的距离 */
+    static double segmentDistance(double px, double pz, double ax, double az, double bx, double bz) {
+        double dx = bx - ax, dz = bz - az;
+        double len2 = dx * dx + dz * dz;
+        double u = len2 > 0 ? ((px - ax) * dx + (pz - az) * dz) / len2 : 0;
+        u = Math.max(0, Math.min(1, u));
+        return Math.hypot(px - (ax + u * dx), pz - (az + u * dz));
+    }
+
+    /** 服务器 tick：轨迹、开始移动、路线进度和偏离、到达、掉出场地、死亡后的收尾（Q8、Q10、Q13） */
     static void tick(MinecraftServer server, ServerPlayer player) {
         Round r = round;
         if (r == null || !player.getUUID().equals(r.player)) return;
@@ -725,6 +810,11 @@ public final class LandArena {
         if (changed) publishMarkers(r);
     }
 
+    /** 偏离超出上限（第七稿 Q10）：插件轮询到就结束本轮；不传送 */
+    static boolean offroute() {
+        return round != null && round.offroute != null;
+    }
+
     /**
      * 一个轨迹点：x、y、z、标志（1 在地上、2 疾跑）、tick（本轮从 prepare 起算）；
      * 第五稿 Q22 另记偏航角、按键（{@link #keyBits}，服务器这一 tick 看到的客户端输入，F23）、本轮开始后的毫秒数。
@@ -787,7 +877,23 @@ public final class LandArena {
     private static void publishMarkers(Round r) {
         if (!r.setup.markers()) {
             markers = null;
+            segments = null;
             return;
+        }
+        if ("route".equals(r.setup.kind())) {
+            List<double[]> verts = new ArrayList<>();
+            verts.add(r.setup.start());
+            verts.addAll(r.setup.points());
+            verts.add(r.setup.goal());
+            List<Segment> segs = new ArrayList<>();
+            for (int i = 0; i + 1 < verts.size(); i++) {
+                double[] a = verts.get(i), b = verts.get(i + 1);
+                boolean done = r.reachedTick != null || i < r.next;
+                segs.add(new Segment(a[0], a[1], a[2], b[0], b[1], b[2], !done && i == r.next, done));
+            }
+            segments = List.copyOf(segs);
+        } else {
+            segments = null;
         }
         List<Marker> list = new ArrayList<>();
         double[] s = r.setup.start();
@@ -817,6 +923,10 @@ public final class LandArena {
         m.put("points", pts);
         m.put("goal", List.of(r.setup.goal()[0], r.setup.goal()[1], r.setup.goal()[2]));
         m.put("memory", r.setup.memory());
+        // 第七稿：插件据此核对 mod 支持走廊判定（旧 mod 没有这两项）
+        m.put("judge", "route".equals(r.setup.kind()) ? "corridor" : "cell");
+        m.put("width", r.setup.width());
+        m.put("offLimit", r.setup.offLimit());
         return m;
     }
 
@@ -834,10 +944,26 @@ public final class LandArena {
         Map<String, Object> route = new LinkedHashMap<>();
         route.put("passed", Arrays.asList(r.passed));
         route.put("next", r.next);
-        List<Map<String, Object>> early = new ArrayList<>();
-        for (int[] e : r.early) early.add(Map.of("point", e[0], "tick", e[1]));
-        route.put("early", early);
+        if ("route".equals(r.setup.kind())) {
+            List<Map<String, Object>> events = new ArrayList<>();
+            for (double[] o : r.offs) {
+                Map<String, Object> e = new LinkedHashMap<>();
+                e.put("from", (int) o[0]);
+                e.put("to", o[1] < 0 ? null : (int) o[1]);
+                e.put("leg", (int) o[2]);
+                e.put("max", round2(o[3]));
+                events.add(e);
+            }
+            Map<String, Object> off = new LinkedHashMap<>();
+            off.put("count", r.offs.size());
+            off.put("max", round2(r.offMax));
+            off.put("now", round2(r.offNow));
+            off.put("events", events);
+            route.put("off", off);
+        }
         m.put("route", route);
+        m.put("offroute", r.offroute);
+        m.put("offrouteAtMs", r.offrouteAtMs);
         m.put("hurt", Map.of("count", r.hurts.size(), "total", round2(r.damageTotal)));
         m.put("dead", r.dead);
         m.put("fell", r.fell);
@@ -874,7 +1000,7 @@ public final class LandArena {
     }
 
     /**
-     * 抽稀的轨迹：从开始移动的前一 tick 起每 4 个点留一个，另外保留事件（起跳、落地、经过中间点、受伤）的那一 tick 和最后一个点；
+     * 抽稀的轨迹：从开始移动的前一 tick 起每 4 个点留一个，另外保留事件（起跳、落地、到达路线点、受伤）的那一 tick 和最后一个点；
      * 超过 3000 个就再抽一半。每个点带它真实的 tick，和事件、中间点的 tick 是同一套计数。
      */
     private static List<List<Number>> trace(Round r) {

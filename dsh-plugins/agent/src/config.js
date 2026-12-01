@@ -57,7 +57,7 @@ const BOW_ARENA_DEFAULTS = Object.freeze({ targets: '1-4', dist: '8-40', rodDist
 // 场地统一（2026-11-29）：两个题型都是 4 × 4 区块（64 × 64 格）、起终点距离 24-56、偏移 0-16
 const LAND_COMMON_DEFAULTS = { origin: LAND_ORIGIN, timeoutSec: 600, memory: 'prefill', size: 4, dist: '24-56', offset: '0-16', relief: { synthetic: '4-12', terrain: '4-24' }, cliffs: '1-3', maxWater: 0.25, markers: true, terrainSources: DEFAULT_TERRAIN_SOURCES, exclude: [] }
 /** 用户自己加的路线题、寻路题场地（type: 'route' / 'goal'）没写的字段 */
-const ROUTE_ARENA_DEFAULTS = Object.freeze({ ...LAND_COMMON_DEFAULTS, ground: 'flat', points: '2-4', edge: '0-2' })
+const ROUTE_ARENA_DEFAULTS = Object.freeze({ ...LAND_COMMON_DEFAULTS, ground: 'flat', points: '2-6', edge: '0-2', width: 0.5, offLimit: 2 })
 const GOAL_ARENA_DEFAULTS = Object.freeze({ ...LAND_COMMON_DEFAULTS, ground: 'synthetic' })
 const CARTOGRAPHY_ARENA_DEFAULTS = Object.freeze({ task: 'mix', scale: '0-3', maps: '1-3', copies: '2-5', ops: '1-4', spare: '0-3', exclude: [] })
 const COOK_ARENA_DEFAULTS = Object.freeze({ station: 'random', raw: '64-128', fuel: '64-128', rawSlots: 2, fuelSlots: 2, n: '1-64', m: '1-64', exclude: [] })
@@ -169,7 +169,8 @@ export const DEFAULTS = Object.freeze({
     remind: true
   },
   /** 候选版本（docs/候选版本实测设计方案.md D3）：prefer = 哪些任务的规划 / 展开 / 修复请求写"优先用候选"：'training' 训练器发起的任务、'all' 全部、'off' 都不写 */
-  candidates: { prefer: 'training' },
+  // maxKeeps（候选与问题核对改进设计方案 §1.2）：一个候选最多"留着"几次，到了就必须转正或放弃
+  candidates: { prefer: 'training', maxKeeps: 3 },
   /** 任务复盘（P4 §9） */
   reflect: {
     /** false = 任务结束只发通知（P3 及以前的行为） */
@@ -265,8 +266,10 @@ export const DEFAULTS = Object.freeze({
      *     dist: 眼睛到标靶的距离 "a-b"（2–60）, rodDist: 钓竿的轮次没写 dist= 时用的距离 "a-b"（2–16，缺省 3-10，第五稿 Q28）, weapon: 武器 "bow" | "crossbow" | "trident" | "fishing_rod" | "any"（缺省 bow，any 每轮在弓、弩、三叉戟里等概率抽一种，不抽钓竿；第三稿加的弩、第四稿加的三叉戟、第五稿加的钓竿）, exclude: 不用, timeoutSec? / wallTimeoutSec? }（命令行同名选项优先），见 docs/弓箭训练场设计方案.md
      * 'route' / 'goal' = 陆地寻路的路线题 / 寻路题（两个题型共用 mod 里的一块场地 land，原点是场地西北角、平地地板的顶面），字段是 { origin,
      *     ground: 地形 "flat" | "synthetic" | "terrain" | "any"（寻路题不收 flat；缺省路线 flat、寻路 synthetic）, memory: 记忆 "prefill" | "none" | "any"（缺省 prefill）,
-     *     size: 场地边长（区块）"k" | "a-b"（2–4，可按地形写成 { flat, synthetic, terrain }；缺省 4，两个题型统一 64 × 64 格）, points: 路线题的中间点数 "k" | "a-b"（1–8，缺省 2-4）,
-     *     edge: 路线题放在场地最外一圈的中间点数 "k" | "a-b"（0–8，超过本轮点数时取点数；缺省 0-2）, offset: 本轮场地在 x、z 方向各自随机偏移的格数 "k" | "a-b"（0–16，缺省 0-16）,
+     *     size: 场地边长（区块）"k" | "a-b"（2–4，可按地形写成 { flat, synthetic, terrain }；缺省 4，两个题型统一 64 × 64 格）,
+     *     路线题（第七稿：沿折线路线前进）另有 points: 平地路线的路线点数 "k" | "a-b"（1–10，段数 = 点数 + 1；缺省 2-6；在场地里随机撒、按顺序连线）,
+     *     turn: 平地路线转角的上限（度）k（0–180，缺省不限）, width: 走廊半宽（格，0.3–3，缺省 0.5）, offLimit: 偏离上限（格，大于 width、最大 10，缺省 2）,
+     *     edge: 平地放在场地最外一圈的路线点数 "k" | "a-b"（0–10，超过本轮点数时取点数；缺省 0-2）, offset: 本轮场地在 x、z 方向各自随机偏移的格数 "k" | "a-b"（0–16，缺省 0-16）,
      *     dist: 起终点的水平直线距离 "a-b"（4–88，可按地形分开写；缺省 24-56）, relief: { synthetic, terrain } 高差 "a-b"（缺省 4-12 / 4-24）,
      *     cliffs: 模拟起伏的悬崖和坑 "k" | "a-b"（0–8，缺省 1-3）, maxWater: 真实世界窗口的水面占比上限（缺省 0.25）, markers: 画观察标记（缺省 true）,
      *     terrainSources: 真实世界的源区域 [[cx, cz, 区块数], …], exclude: 不用, timeoutSec? / wallTimeoutSec? }（命令行同名选项优先），见 docs/陆地寻路训练场设计方案.md
@@ -304,7 +307,13 @@ export const DEFAULTS = Object.freeze({
     inspectMaxBytes: 8000,
     /** 只给 agent 看 steveX 的工具与 extraTools，其余 DSH 内置工具（shell、文件读写……）全部关掉（§5.4） */
     exclusiveTools: true,
-    extraTools: ['ask_user_question', 'todo_write']
+    extraTools: ['ask_user_question', 'todo_write'],
+    /**
+     * 离线运行代码工具设计方案 §3.4：插件开的非快树会话（训练每一轮的任务会话、复盘会话）用的 DSH agent 预设。
+     * 给 PTC 预设（如 'stevex-code'）→ 模型经 run_code 写程序、程序里调工具；null = 和快树会话一样用 fast.sessionPreset。
+     * 预设本身（呈现模式 ptc、PTC 运行时的启动器、沙箱 read-only）在 DSH 的 profile 里配。
+     */
+    codePreset: null
   },
   promptsDir: path.join(steveXRoot, 'dsh-plugins', 'agent', 'prompts'),
   logger: console
@@ -342,6 +351,7 @@ export function normalizeConfig(raw = {}) {
   if (!(typeof config.camera.speed === 'number' && config.camera.speed >= 30 && config.camera.speed <= 3600)) throw new Error('stevex-agent config: camera.speed must be a number within 30-3600 (degrees per second)')
   if (!['changed', 'always'].includes(config.reflect.onDone)) throw new Error('stevex-agent config: reflect.onDone must be "changed" or "always"')
   if (!['training', 'all', 'off'].includes(config.candidates.prefer)) throw new Error('stevex-agent config: candidates.prefer must be "training", "all" or "off"')
+  if (!(Number.isInteger(config.candidates.maxKeeps) && config.candidates.maxKeeps >= 1)) throw new Error('stevex-agent config: candidates.maxKeeps must be an integer >= 1')
   if (!(Number.isInteger(config.curate.everyTasks) && config.curate.everyTasks >= 0)) throw new Error('stevex-agent config: curate.everyTasks must be a non-negative integer (0 = manual only)')
   if (!(Number.isInteger(config.curate.listLimit) && config.curate.listLimit > 0)) throw new Error('stevex-agent config: curate.listLimit must be a positive integer')
   for (const key of ['timeoutSec', 'wallTimeoutSec', 'pollMs']) {
@@ -558,6 +568,9 @@ export function normalizeConfig(raw = {}) {
   config.training.brewing = path.resolve(steveXRoot, config.training.brewing)
   for (const key of ['maxOutputChars', 'inspectMaxBytes']) {
     if (!(Number.isInteger(config.planner[key]) && config.planner[key] > 0)) throw new Error(`stevex-agent config: planner.${key} must be a positive integer`)
+  }
+  if (!(config.planner.codePreset === null || (typeof config.planner.codePreset === 'string' && config.planner.codePreset.trim()))) {
+    throw new Error('stevex-agent config: planner.codePreset must be null or a non-empty agent preset name')
   }
   for (const key of ['runtimeDir', 'fastTreeDir', 'capsulesDir', 'historyDir', 'visionRoot', 'promptsDir']) {
     if (config[key] !== null) config[key] = path.resolve(steveXRoot, config[key])

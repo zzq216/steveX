@@ -27,14 +27,19 @@ import { FAILURE } from './status.js'
  * @param {(node: object, rootId: string) => { spec: object, check: { ok: boolean, errors: string[], nodeCount: number } }} options.compile
  * @param {number} [options.maxNodes]  整份补丁新节点的合计上限
  * @param {object} [options.origin]    打在每个新子树根上的来源标记 { request, type }（§4.6，供 P4 识别临时补丁）
+ * @param {(anchor: string, n: number, taken: Set<string>) => string} [options.newId]  新节点的 id（缺省 `<锚点>.p<版本>`、`…p<版本>b`…）
+ * @param {boolean} [options.allowSet]  认 set 操作（胶囊补丁保存设计方案 §2.1：只改节点的几个字段，不动孩子）
+ * 胶囊补丁（胶囊补丁保存设计方案）：root 传 null——胶囊没有运行中的实例，不做"已经执行完"的检查
  * @returns {{ errors: string[] } | { errors: [], spec: object, steps: object[], ids: string[], nodeCount: number }}
  */
-export function planPatch({ spec, root, ops, version, compile, maxNodes, origin }) {
+export function planPatch({ spec, root, ops, version, compile, maxNodes, origin, newId = null, allowSet = false }) {
   if (!Array.isArray(ops)) return { errors: ['ops must be a list of { op, id, node? }'] }
 
   let work = structuredClone(spec)
   const index = indexSpec(work)
-  const live = indexLive(root)
+  const live = root ? indexLive(root) : new Map()
+  const taken = new Set(index.keys())
+  const ops$ = allowSet ? [...OPS, 'set'] : OPS
   const gone = new Map()      // id → 哪条操作把它（或它的祖先）换掉 / 删掉了
   const tails = new Map()     // insert-after 锚点 → 本补丁里最后插在它后面的节点
   const suffixes = new Map()  // 锚点 → 已分配的新 id 个数
@@ -48,10 +53,10 @@ export function planPatch({ spec, root, ops, version, compile, maxNodes, origin 
     const fail = (message) => errors.push(`${at}: ${message}`)
 
     if (!op || typeof op !== 'object') return fail('each op must be an object { op, id, node? }')
-    if (!OPS.includes(op.op)) return fail(`unknown op "${op.op}"; use one of ${OPS.join(' / ')}`)
+    if (!ops$.includes(op.op)) return fail(`unknown op "${op.op}"; use one of ${ops$.join(' / ')}`)
     if (typeof op.id !== 'string') return fail('id must be a node id string such as "n1.3"')
-    if (op.op === 'remove' && op.node !== undefined) return fail('remove takes no node')
-    if (op.op !== 'remove' && (op.node === undefined || op.node === null)) return fail(`${op.op} needs a node`)
+    if ((op.op === 'remove' || op.op === 'set') && op.node !== undefined) return fail(`${op.op} takes no node${op.op === 'set' ? ' (write the fields to change next to op / id, e.g. { op: "set", id, params: {…} })' : ''}`)
+    if (op.op !== 'remove' && op.op !== 'set' && (op.node === undefined || op.node === null)) return fail(`${op.op} needs a node`)
     if (gone.has(op.id)) return fail(`${op.id} was already replaced or removed by ${gone.get(op.id)} in this patch`)
 
     const entry = index.get(op.id)
@@ -62,6 +67,21 @@ export function planPatch({ spec, root, ops, version, compile, maxNodes, origin 
     }
     const { node: target, parent } = entry
     const inList = parent && (parent.type === 'Sequence' || parent.type === 'Selector')
+
+    // set：只改这个节点的几个字段（整字段替换），孩子不动、id 不变
+    if (op.op === 'set') {
+      const fields = Object.keys(op).filter((k) => k !== 'op' && k !== 'id')
+      if (!fields.length) return fail(`set needs at least one field to change: ${SET_FIELDS.join(' / ')}`)
+      const bad = fields.filter((k) => !SET_FIELDS.includes(k))
+      if (bad.length) return fail(`set cannot change ${bad.join(', ')} (only ${SET_FIELDS.join(' / ')}; to change children, an expect or the node type use replace)`)
+      for (const k of fields) {
+        if ((k === 'ref' || k === 'cmd') && !(k in target)) return fail(`${op.id} is a ${target.type} without ${k}; it cannot be set`)
+        if (op[k] === null) delete target[k]
+        else target[k] = structuredClone(op[k])
+      }
+      steps.push({ op: 'set', id: op.id, fields })
+      return
+    }
 
     if (op.op !== 'replace' && !inList) {
       return fail(parent
@@ -81,11 +101,11 @@ export function planPatch({ spec, root, ops, version, compile, maxNodes, origin 
 
     const n = suffixes.get(op.id) ?? 0
     suffixes.set(op.id, n + 1)
-    const newId = n === 0 ? `${op.id}.p${version}` : `${op.id}.p${version}${String.fromCharCode(97 + n)}`
+    const nodeId = newId ? newId(op.id, n, taken) : n === 0 ? `${op.id}.p${version}` : `${op.id}.p${version}${String.fromCharCode(97 + n)}`
 
     let sub = null
     if (op.op !== 'remove') {
-      const { spec: compiled, check } = compile(op.node, newId)
+      const { spec: compiled, check } = compile(op.node, nodeId)
       if (!check.ok) {
         errors.push(...check.errors.map((e) => `${at}: ${e}`))
         return
@@ -93,7 +113,7 @@ export function planPatch({ spec, root, ops, version, compile, maxNodes, origin 
       sub = compiled
       if (origin) sub.origin = origin
       nodeCount += check.nodeCount
-      walkSpec(sub, (node) => ids.push(node.id))
+      walkSpec(sub, (node) => { ids.push(node.id); taken.add(node.id) })
     }
 
     const step = { op: op.op, id: op.id, parentId: parent?.id ?? null, spec: sub }
@@ -134,6 +154,8 @@ export function planPatch({ spec, root, ops, version, compile, maxNodes, origin 
 }
 
 const OPS = ['replace', 'insert-before', 'insert-after', 'remove']
+/** set 能改的字段（胶囊补丁保存设计方案 §2.1）：ref = Compute / 条件代码的引用，cmd = 命令 */
+const SET_FIELDS = ['name', 'params', 'writes', 'read', 'ref', 'cmd']
 const SINGLE_CHILD = ['Repeat', 'ForEach', 'Inverter', 'Retry', 'Timeout']
 const LOOPS = ['Repeat', 'ForEach']
 

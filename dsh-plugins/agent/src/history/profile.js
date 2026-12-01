@@ -10,6 +10,8 @@
  *   之前的事件没有 calls.observe，Steps / Action 的 reads 当时就是观察读取（expect 额外要的来源极少），按观察读取算
  * - 节点 / 胶囊的耗时按"运行时钟"算：只计 running 期间，所以等 LLM 回合的时间不会算到外层节点头上
  * - 节点 / 胶囊的调用次数含子树：叶子退出时，计入当时所有已进入、尚未退出的节点
+ * - calls（候选评估证据补充设计方案 E3）：任务树自己的调用点（节点 id 不带 "/"）调胶囊时传的实参（退出事件的 args，
+ *   执行器在进入时按调用方黑板解析）。胶囊内部的调用不收：那些参数是胶囊版本的一部分，哈希已经定了
  */
 
 const TERMINAL = ['done', 'failed']
@@ -80,6 +82,7 @@ export function buildProfile(events, { top = 10, repeatMin = 3 } = {}) {
   const open = [] // { id, enterRun }
   const nodes = new Map() // id → { id, name, type, ref, runs, modCalls, ms }
   const capsules = new Map() // ref → { ref, runs, modCalls, ms }
+  const callSites = new Map() // id|ref|args → { id, ref, args, runs }
   let actions = 0
   let reads = 0
   let observeReads = 0
@@ -114,6 +117,12 @@ export function buildProfile(events, { top = 10, repeatMin = 3 } = {}) {
       cap.modCalls += frame.calls
       cap.ms += ms
       capsules.set(e.ref, cap)
+      if (!e.id.includes('/') && e.args !== undefined) {
+        const key = `${e.id}|${e.ref}|${JSON.stringify(e.args)}`
+        const call = callSites.get(key) ?? { id: e.id, ref: e.ref, args: e.args, runs: 0 }
+        call.runs++
+        callSites.set(key, call)
+      }
     }
   }
   const modCalls = actions + reads
@@ -137,8 +146,31 @@ export function buildProfile(events, { top = 10, repeatMin = 3 } = {}) {
     modCalls, actions, reads, observeReads, settleReads, nodeRuns,
     capsules: capsuleRows.slice(0, top),
     nodes: nodeRows.slice(0, top),
-    repeats
+    repeats,
+    calls: [...callSites.values()].slice(0, MAX_CALLS),
+    ...(callSites.size > MAX_CALLS ? { callsMore: callSites.size - MAX_CALLS } : {})
   }
+}
+
+/** 调用点 × 实参最多列几种（循环里按黑板变量调的，每轮实参都不同） */
+const MAX_CALLS = 12
+
+/** 实参指纹 → 一行文字：{brakeRadius: 0.7, targets: #44608f8e}；解析失败的是 null */
+function argsText(args) {
+  if (args === null) return '（实参解析失败）'
+  const entries = Object.entries(args ?? {})
+  return `{${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join(', ')}}`
+}
+
+/**
+ * 调用点的实参（E3），一行一个："n1.2 → trees/x@h：{…}"；给成本画像和"和参考过的同类任务比"用。
+ * 旧记录的画像没有 calls → null（调用方写"这条记录没有记参数"）；记了但没调胶囊 → []。
+ */
+export function callLines(profile) {
+  if (!profile || !Array.isArray(profile.calls)) return null
+  const lines = profile.calls.map((c) => `${c.id} → ${c.ref}：${argsText(c.args)}${c.runs > 1 ? `（${c.runs} 次）` : ''}`)
+  if (profile.callsMore) lines.push(`…另有 ${profile.callsMore} 种调用点 × 实参`)
+  return lines
 }
 
 const OBSERVED_LEAVES = ['Steps', 'Action']
@@ -172,6 +204,11 @@ export function formatProfile(profile) {
   if (profile.capsules.length) {
     lines.push(`按胶囊（前 ${profile.capsules.length}，按 mod 调用排；调用与耗时含子树）：`)
     for (const c of profile.capsules) lines.push(`  ${c.ref}  ${c.runs} 次  调用 ${c.modCalls}（${pct(c.callShare)}）  ${sec(c.ms)}（${pct(c.timeShare)}）`)
+  }
+  const calls = callLines(profile)
+  if (calls?.length) {
+    lines.push('这次的树调用胶囊时传的参数（调用点 → 胶囊：实参；列表 / 长文本只给指纹）：')
+    for (const line of calls) lines.push(`  ${line}`)
   }
   if (profile.nodes.length) {
     lines.push(`按节点（前 ${profile.nodes.length}）：`)

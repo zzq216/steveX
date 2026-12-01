@@ -59,8 +59,8 @@ export function historyTools({ history, bridge, maxOutputChars }) {
     {
       name: 'task_motion',
       description: [
-        '查一个以往任务的逐 tick 移动记录（每 tick 的位置、水平速度、朝向、在不在地上、是否疾跑、按着的键），用来核对以往任务里记下的判断。只有陆地寻路训练场的轮次有（task_get 的记录里写着有没有）；已归档的没有。只在复盘、整理回合可用。',
-        `查法同 bt_inspect 的 motion：不给 from / to = 概览（覆盖的 tick 范围、按键变化表、那一轮的事件 tick）；给 from / to（tick）= 逐 tick 的行，一次最多 ${MOTION_MAX_TICKS} tick。`
+        '查一个以往任务的逐 tick 移动记录（每 tick 的位置、水平速度、朝向、在不在地上、是否疾跑、按着的键；还有属于第几段、离这一段目标点多远、离这一段连线的横向偏差、朝向和指向目标点方位的差），用来核对以往任务里记下的判断。只有陆地寻路训练场的轮次有（task_get 的记录里写着有没有）；已归档的没有。只在复盘、整理回合可用。',
+        `查法同 bt_inspect 的 motion：不给 from / to = 概览（覆盖的 tick 范围、每一段的线段、按键变化表、那一轮的事件 tick，含到达各路线点、每次偏离路线、每段离连线最远、离目标点最近却没到达的时刻）；给 from / to（tick）= 逐 tick 的行，一次最多 ${MOTION_MAX_TICKS} tick。`
       ].join('\n'),
       parameters: {
         taskId: { type: 'string', required: true, description: '任务 id（task_search / task_get 里的）' },
@@ -78,11 +78,11 @@ export function historyTools({ history, bridge, maxOutputChars }) {
       name: 'task_assess',
       description: [
         '复盘时评估这次的树：成本高（mod 调用多）、耗时长、等 LLM 回合多、容易出错的地方。依据是复盘请求里的成本画像（需要细节用 bt_inspect）。可以多次调用，后一次覆盖前一次。',
-        '- issues：0–5 条 { where, kind, problem, evidence, idea?, status? }。status 不写 = open（待以后的任务核对）；写 blocked = 受现有能力限制（缺少某个命令 / 能力，换写法也改不了），不再进以后的核对，仍挂在胶囊上可见。where = 节点 id 或这次用到的胶囊引用（可不带 @hash）；kind = cost / time / turns / fragile / other；problem 写问题是什么；evidence 写成本画像或事件里的依据；idea 可选，写你设想的改法',
+        '- issues：0–5 条 { where, node?, kind, problem, evidence, idea?, status? }，别的字段会报错。status 不写 = open（待以后的任务核对）；写 blocked = 受现有能力限制（缺少某个命令 / 能力，换写法也改不了），不再进以后的核对，仍挂在胶囊上可见。where = 节点 id（子树里的写 "n1.6/c.2.1"）或这次用到的胶囊引用（可不带 @hash）；node 只在 where 是子树引用（"trees/…"）时可写，= 问题在子树里的哪个节点（子树里的 id，如 "c.2.1.5.1"）；kind = cost / time / turns / fragile / other；problem 写问题是什么；evidence 写成本画像或事件里的依据；idea 可选，写你设想的改法',
         '- none：没有值得记的问题时写理由（如"每次合成只调用一次子树，调用次数已接近下限"）。issues 与 none 二选一',
         '- claims：复盘请求里列出了"涉及这次所用版本的待核对判断"时，逐条核对 { ref: "<名字>@<新版哈希>", claim: <方括号里的序号>, status: confirmed（这次的情况印证了判断）| refuted（这次的情况推翻了判断）| open（这次的情况说明不了）, evidence }。只按这次实际跑的那一版的结果核对：判断涉及另一版在这次会怎样、而另一版这次没跑，就是 open，不要推演',
-        '- review：复盘请求里列出了以往任务待验证的问题时，逐条核对 { record, issue, status: resolved | open | wrong | blocked, evidence }（blocked = 受现有能力限制，以后不再核对）。record = 那条问题所属的任务 id（如 "task-20261107022153-2"），issue = 问题前面方括号里的序号（数字，如 [0] 就写 0）',
-        '这条评估会和这次的树一起存进任务历史；问题挂在胶囊上时，用到这个胶囊的规划在 capsule_search 里也看得到。任务做成时，结束复盘前必须先评估。'
+        '- review：复盘请求里列出了以往任务待验证的问题时，逐条核对 { record, issue, status: resolved | open | wrong | blocked | deferred, evidence, waitingFor? }，按节点归组列出的也可以一次核对整组 { group: "<组名，如 trees/x#c.2.1.5.1>", status, evidence, waitingFor? }（展开成组里每一条、各自照常校验）（blocked = 受现有能力限制，以后不再核对；deferred = 设想要改的节点和某个已有候选改的是同一处、要等它的结论，waitingFor 写那个胶囊名，候选有结论后会重新列出、不计入核为 open 的次数；改的不是同一处会被拒绝——候选位被占不是理由，一个候选可以用 versionNote.changes 带几处改动）。有设想的问题核为 wrong、或以往核为 open 过又核为 open 时，evidence 要写出处：事实库里的事实名、实测（任务 id 或"本任务 / 这次"加 tick）或源码（xxx.java 加行号）；核为 blocked 要写明现有的哪条命令 / 工具做不到什么（系统记下当时的命令表，以后加了命令或改了说明，有设想的 blocked 问题会重新列出）；已核为 open 两次的有设想问题不能再只核 open——这次复盘存下了它所在胶囊的候选（设想做进了候选）才可以，否则核为 deferred / blocked / wrong。不符合会报错。record = 那条问题所属的任务 id（如 "task-20261107022153-2"），issue = 问题前面方括号里的序号（数字，如 [0] 就写 0）',
+        '这条评估会和这次的树一起存进任务历史；where 是胶囊引用或子树里的节点时，问题挂到那个胶囊上：用到它的规划在 capsule_get 里看得到，以后执行过它的任务复盘时会列出来核对。任务做成时，结束复盘前必须先评估。'
       ].join('\n'),
       parameters: {
         requestId: { type: 'string', required: true, description: '复盘请求 id，如 "c1"' },

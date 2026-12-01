@@ -461,6 +461,19 @@ test('capsule_repin：存新版代码后列出还钉着旧版的子树；换引�
   assert.match(prompts.skills.review, /要让库里某棵树改用新版，用 `capsule_repin`/)
 })
 
+test('胶囊说明的边界（候选评估证据补充 E2）：capsule_save / capsule_describe 的 description 参数都写明说明会被规划照用、没实测的设想和建议参数不写进来', async () => {
+  const { reflectTools } = await import('../src/tools/reflect.js')
+  const { curateTools } = await import('../src/tools/curate.js')
+  const save = reflectTools({ bridge: null }).find((t) => t.name === 'capsule_save')
+  const describe = curateTools({ bridge: null }).find((t) => t.name === 'capsule_describe')
+  for (const tool of [save, describe]) {
+    const text = tool.parameters.description.description
+    assert.match(text, /做什么、在什么前提下用/, tool.name)
+    assert.match(text, /规划会把说明当成现成结论直接照用：写进来的数字要是实测过的（写明出自哪次任务），没实测过的设想、建议的参数不写在这里/, tool.name)
+    assert.match(text, /改进设想写进 task_assess 的问题设想，要改胶囊就存候选/, tool.name)
+  }
+})
+
 test('capsule_save 的命名规则（2026-11-21）：新名字要写成"领域.做什么"，不能用临时领域；已有名字替换时不查', async () => {
   const { capsuleNameProblem } = await import('../src/capsules/save.js')
   for (const ok of ['craft.plan-batch-fill', 'anvil.slot0-has-item', 'trees.x-y', 'inv.lost-exact-others-unchanged']) assert.equal(capsuleNameProblem(ok), null, ok)
@@ -632,6 +645,44 @@ test('motion 查询：概览给范围、对齐 task/start 的 ms、按键变化�
   assert.match(queryMotion(data, { from: 300, to: 400 }).error, /记录覆盖 tick 10–259/)
   assert.match(queryMotion(data, { from: 50, to: 40 }).error, /小于/)
   assert.match(queryMotion(data, { from: 1.5 }).error, /整数/)
+})
+
+test('motion 查询：有 course 时每行多 leg / dist / off / aim，概览给每段连线、每段离连线最远和"最近却没到达"的时刻；到达终点之后写 -（2026-11-30；第七稿 off 量到线段、路线题的说明）', () => {
+  // 第 1 段从 (0.5, 0.5) 往 +z 走到第 1 点 (0.5, 10.5)，途中往 +x 漂到 1.5；第 2 段往 +x 走向终点 (10.5, 10.5)，
+  // 但在 z = 11.4 那条线上走过了头（最近 0.9 格），又折回来进格
+  const rows = [[0, 0, 0.5, 101, 0.5, 0, 1, 0]]
+  for (let t = 1; t <= 10; t++) rows.push([t, t * 50, 0.5 + 0.1 * t, 101, 0.5 + t, 0, 1, 65])
+  for (let t = 11; t <= 21; t++) rows.push([t, t * 50, 1.5 + (t - 10), 101, 11.4, -90, 1, 65])
+  rows.push([22, 1100, 11.5, 101, 11.4, 90, 1, 65], [23, 1150, 10.5, 101, 10.5, 90, 1, 65], [24, 1200, 10.5, 101, 10.5, 90, 1, 0])
+  const course = { start: [0.5, 101, 0.5], points: [[0.5, 101, 10.5]], goal: [10.5, 101, 10.5], passed: [10], started: 1, reached: 23 }
+  const data = { taskId: 't', startMs: 0, rows, moments: [{ tick: 1, what: '开始移动' }, { tick: 10, what: '按顺序经过第 1 点' }, { tick: 23, what: '到达终点' }], course }
+
+  const overview = queryMotion(data, {})
+  assert.deepEqual(overview.value.legs, ['1：(0.5, 0.5) → 第 1 点 (0.5, 10.5)', '2：(0.5, 10.5) → 终点 (10.5, 10.5)'])
+  assert.deepEqual(overview.value.moments, [
+    '1 开始移动',
+    '10 按顺序经过第 1 点',
+    '10 第 1 段（往第 1 点）离连线最远：横偏 +1.00 格，离第 1 点 1.00 格',
+    '19 离终点最近 0.90 格但没到达（横偏 -0.90 格），之后又远离了 0.5 格以上',
+    '21 第 2 段（往终点）离连线最远：横偏 -2.19 格，离终点 2.19 格',
+    '23 到达终点'
+  ], '第七稿：off 量到线段，冲过终点的那几行按到端点的距离')
+  assert.match(overview.value.usage, /leg dist off aim$/)
+  assert.ok(overview.value.notes.some((n) => /只是量偏差的尺子，不是要求走的路线/.test(n)))
+
+  const page = queryMotion(data, { from: 5, to: 24 })
+  assert.equal(page.value.columns, 'tick ms x y z v yaw ground sprinting extra keys leg dist off aim')
+  assert.match(page.value.rows[0], / 1 5\.02 \+0\.50 -5\.7$/, '往 +z 走、人在连线左边（+x）：off 为正；目标偏在右边：aim 为负')
+  assert.match(page.value.rows.find((r) => r.startsWith('11 ')), / 2 8\.05 -0\.90 \+6\.4$/, '第 1 点经过之后就算第 2 段')
+  assert.match(page.value.rows.find((r) => r.startsWith('24 ')), / - - - -$/, '到达终点之后没有段')
+  assert.ok(page.value.notes.some((n) => /^off：/.test(n)) && page.value.notes.some((n) => /^aim：/.test(n)))
+  assert.ok(JSON.stringify(queryMotion({ ...data, course: undefined }, { from: 5, to: 6 }).value.rows).indexOf(' 1 5.02') < 0, '没有 course 的旧记录照旧')
+  assert.match(page.value.rows.find((r) => r.startsWith('21 ')), / 2 2\.19 -2\.19 /, '越过线段末端：按到端点的距离，正负号照旧按左右')
+  // 第七稿：路线题（course 带走廊半宽）的说明写成判定用的路线
+  const routed = queryMotion({ ...data, course: { ...course, width: 0.5 } }, {})
+  assert.ok(routed.value.notes.some((n) => /这就是判定用的路线：离当前段超过走廊半宽 0\.5 格就是偏离/.test(n)))
+  assert.ok(!routed.value.notes.some((n) => /只是量偏差的尺子/.test(n)))
+  assert.ok(queryMotion({ ...data, course: { ...course, width: 0.5 } }, { from: 5, to: 6 }).value.notes.some((n) => /^路线题：这些段就是判定用的路线/.test(n)))
 })
 
 test('motion 查询：同一个服务器 tick 里先收到的位置（标志 4）另占一行，extra 写 1；两行之间按一步算速度（《陆地判定按移动包设计方案》J2）', () => {

@@ -415,7 +415,10 @@ export class ForEach extends Node {
     }
     this.index++
     this.child.reset()
-    return this.index >= this.items.length ? SUCCESS : RUNNING
+    if (this.index >= this.items.length) return SUCCESS
+    // 和 Repeat 一样：每项之间只让出一次事件循环，不等心跳（2026-11-30：原来下一项要等约 50 ms 的心跳，路线题每个路点晚 1 tick 转向）
+    ctx.wake?.()
+    return RUNNING
   }
 
   onAbort(ctx) { this.child.abort(ctx) }
@@ -434,6 +437,8 @@ export class ForEach extends Node {
  * - 退出（SUCCESS / FAILURE 都算）时把 signature.outputs 声明的键拷回调用方，然后丢弃实例帧；
  *   丢弃前把实例帧的值交给 ctx.onFrameExit 留一份（2026-11-13：树只有一个 use 时，复盘否则看不到配方、摆料计划这些中间值）
  * - 被中止时实例帧**冻结保留**（恢复时"这个胶囊走到哪了"是证据之一）
+ * - 以 FAILURE 退出时另留一份实例帧（failedFrame）：原地重试（reopenFailure）从胶囊里失败的叶子接着跑，
+ *   要接回同一个实例帧，否则胶囊里前面节点写的键全没了（2026-12-01 task-20261201090150-7：重试报 blackboard has no key "legs"）
  */
 export class SubTree extends Node {
   constructor(spec, child, entry) {
@@ -441,10 +446,11 @@ export class SubTree extends Node {
     this.child = child
     this.entry = entry
     this.frame = null
+    this.failedFrame = null
   }
 
   children() { return [this.child] }
-  onReset() { this.frame = null }
+  onReset() { this.frame = null; this.failedFrame = null }
 
   onTick(ctx) {
     if (!this.frame) {
@@ -467,12 +473,19 @@ export class SubTree extends Node {
     }
     if (status === FAILURE) this.lastError = this.child.lastError
     ctx.onFrameExit?.(this, this.frame.snapshot(), status)
+    this.failedFrame = status === FAILURE ? this.frame : null
     this.frame = null
     return status
   }
 
   onAbort(ctx) { this.child.abort(ctx) }
-  onReopenFailure() { return this.child.reopenFailure() }
+  onReopenFailure() {
+    if (!this.child.reopenFailure()) return false
+    // 接回失败时的实例帧；没有（进入时解析参数就失败了）就照常在下一 tick 新建
+    this.frame = this.failedFrame
+    this.failedFrame = null
+    return true
+  }
 
   describe() {
     return { ...super.describe(), ref: this.spec.ref, frame: this.frame?.snapshot() ?? null }
@@ -524,6 +537,8 @@ export class Retry extends Decorator {
     this.attempts++
     this.child.reset()
     this.waitUntil = ctx.now() + this.delayMs
+    // 不等间隔的重试马上开始下一次（同 Repeat / ForEach）；有 delayMs 的按心跳到点
+    if (this.delayMs <= 0) ctx.wake?.()
     return RUNNING
   }
 }
